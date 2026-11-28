@@ -1,6 +1,6 @@
 import { AppError } from '../errors.mjs';
 import { languageMap, scriptNames } from '../../public/languages.js';
-import { toolCatalog } from '../../public/catalog.js';
+import { toolCatalog, translationTools } from '../../public/catalog.js';
 import { validateWav } from '../ai/speech.mjs';
 import { validateUpload } from './documents.mjs';
 
@@ -44,6 +44,10 @@ export function toolInput(id, body, profile) {
     if (!scripts.has(body.fromScript) || !scripts.has(body.toScript)) throw new AppError(422, 'SCRIPT_UNSUPPORTED', 'Choose a native script or Latin transliteration for this language.');
     input.fromScript = body.fromScript; input.toScript = body.toScript;
     input.targetLanguage = sourceLanguage;
+  }
+  if (translationTools.includes(id)) {
+    input.tone = body.tone ?? 'natural';
+    if (!['natural', 'formal', 'informal'].includes(input.tone)) throw new AppError(400, 'INVALID_TRANSLATION_MODE', 'Choose natural, formal, or informal translation.');
   }
   if (id === 'stt') input.targetLanguage = sourceLanguage;
   if (['writing','paraphrase','summarize'].includes(id)) {

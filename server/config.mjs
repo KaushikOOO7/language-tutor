@@ -27,6 +27,10 @@ export const config = {
   host: process.env.HOST || '127.0.0.1',
   port: Number(process.env.PORT || 3000),
   databasePath: resolve(process.env.DATABASE_PATH || './data/tutor.sqlite'),
+  supabase: {
+    url: process.env.SUPABASE_DB_URL || '',
+    ca: process.env.SUPABASE_DB_CA_FILE ? readFileSync(process.env.SUPABASE_DB_CA_FILE, 'utf8') : undefined,
+  },
   origin: process.env.APP_ORIGIN || `http://localhost:${process.env.PORT || 3000}`,
   secureCookie: process.env.COOKIE_SECURE === 'true',
   ai: {

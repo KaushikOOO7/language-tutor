@@ -10,6 +10,7 @@ import { validateWav } from './ai/speech.mjs';
 import { languageCatalog, languageMap, scriptNames } from '../public/languages.js';
 import { toolCatalog, learningResources } from '../public/catalog.js';
 import { toolInput } from './tools/input.mjs';
+import { handleGuide } from './guide-api.mjs';
 
 const publicDir = resolve('public');
 const mimeTypes = { '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.svg': 'image/svg+xml', '.webmanifest': 'application/manifest+json' };
@@ -17,6 +18,11 @@ const mimeTypes = { '.html': 'text/html; charset=utf-8', '.css': 'text/css; char
 function textField(value, label, max = 3000, min = 1) {
   if (typeof value !== 'string' || value.trim().length < min || value.length > max) throw new AppError(400, 'INVALID_INPUT', `${label} must contain ${min} to ${max} characters.`);
   return value.trim();
+}
+function pageOffset(url) {
+  const offset = url.searchParams.get('offset') || '0';
+  if (!/^\d{1,7}$/.test(offset)) throw new AppError(400, 'INVALID_INPUT', 'Choose a valid history offset.');
+  return Number(offset);
 }
 function profileInput(body) {
   if (!Object.hasOwn(languages, body.language) || !Object.hasOwn(languages, body.nativeLanguage) || !levels.includes(body.level)) {
@@ -65,7 +71,7 @@ function workflowInput(workflow, body) {
   if (workflow === 'conversation') return { message: textField(body.message, 'Message', 4000), durationSeconds };
   if (workflow === 'createActivity') {
     if (!['lesson', 'quiz', 'reading', 'writing', 'listening', 'speaking'].includes(body.kind)) throw new AppError(400, 'INVALID_ACTIVITY_KIND', 'Choose lesson, quiz, reading, writing, listening, or speaking. Conversation and vocabulary have their own workflows.');
-    return { kind: body.kind, focus: body.focus ? textField(body.focus, 'Activity focus', 500) : undefined };
+    return { kind: body.kind, skill: body.kind === 'quiz' && body.skill === 'grammar' ? 'grammar' : undefined, focus: body.focus ? textField(body.focus, 'Activity focus', 500) : undefined };
   }
   if (workflow === 'assessActivity') return { activityId: textField(body.activityId, 'Activity ID', 100),
     answers: body.answers, text: body.text ? textField(body.text, 'Response', 6000) : undefined, durationSeconds };
@@ -118,14 +124,14 @@ export function createApplication({ config, repository: repo, ai, speech, orches
         }
         if (method === 'GET' && path === '/api/status') {
           const capabilities = { ai:ai.status(), speech:speech.status(), translation:translation.status(), ocr:ocr.status() };
-          send(response, 200, { ...capabilities, languages: Object.keys(languages), languageCatalog, scriptNames, levels, activityKinds,
+          send(response, 200, { ...capabilities, persistence: config.supabase?.url ? 'supabase' : 'sqlite', languages: Object.keys(languages), languageCatalog, scriptNames, levels, activityKinds,
             tools:toolCatalog.map(tool => ({ ...tool, ready:tool.needs.every(name => capabilities[name]?.configured) })), resources:learningResources,
             agents: Object.entries(agents).map(([id, agent]) => ({ id, name: agent.name, description: agent.description })) });
           return;
         }
         if (method === 'GET' && path === '/api/session') {
-          const id = authenticate(repo, request);
-          send(response, 200, { user: id ? repo.user(id) : null, profile: id ? repo.profile(id) : null, preferences:id ? repo.preferences(id) : null }); return;
+          const id = await authenticate(repo, request);
+          send(response, 200, { user: id ? await repo.user(id) : null, profile: id ? await repo.profile(id) : null, preferences:id ? await repo.preferences(id) : null }); return;
         }
         if (method === 'POST' && ['/api/auth/register', '/api/auth/login'].includes(path)) {
           limiter.take(`auth:${request.socket.remoteAddress}`, 15, 15 * 60000);
@@ -138,58 +144,91 @@ export function createApplication({ config, repository: repo, ai, speech, orches
             const profile = profileInput(body);
             const name = textField(body.name, 'Name', 60);
             const record = await passwordRecord(body.password);
-            try { user = repo.createUser({ email, name, profile, ...record }); }
+            try { user = await repo.createUser({ email, name, profile, ...record }); }
             catch (error) {
-              if (String(error.message).includes('UNIQUE')) throw new AppError(409, 'ACCOUNT_EXISTS', 'An account with this email already exists. Sign in to continue.');
+              if (error.code === '23505' || String(error.message).includes('UNIQUE')) throw new AppError(409, 'ACCOUNT_EXISTS', 'An account with this email already exists. Sign in to continue.');
               throw error;
             }
           } else {
-            const found = repo.userByEmail(email);
+            const found = await repo.userByEmail(email);
             if (!await verifyPassword(body.password, found)) throw new AppError(401, 'INVALID_CREDENTIALS', 'The email or password is incorrect.');
-            user = repo.user(found.id);
+            user = await repo.user(found.id);
           }
-          createSession(repo, user.id, response, config.secureCookie);
-          send(response, 200, { user, profile: repo.profile(user.id) }); return;
+          await createSession(repo, user.id, response, config.secureCookie);
+          send(response, 200, { user, profile: await repo.profile(user.id) }); return;
         }
         if (method === 'POST' && path === '/api/auth/logout') {
-          logout(repo, request, response, config.secureCookie); send(response, 200, { ok: true }); return;
+          await logout(repo, request, response, config.secureCookie); send(response, 200, { ok: true }); return;
         }
-        const userId = requireUser(repo, request);
-        const profile = repo.profile(userId);
+        const userId = await requireUser(repo, request);
+        const profile = await repo.profile(userId);
+        if (path.startsWith('/api/guide/')) {
+          const controller = new AbortController();
+          const cancel = () => { if (!response.writableEnded) controller.abort(); };
+          response.once('close', cancel);
+          try {
+            const capabilities = { ai: ai.status(), speech: speech.status(), translation: translation.status(), ocr: ocr.status() };
+            const result = await handleGuide({ url, method, store: repo.guide, userId, profile, ai, capabilities, signal: controller.signal, text: textField,
+              body: () => readJSON(request), limit: action => limiter.take(`guide:${userId}:${action}`, 40, 3600000) });
+            send(response, 200, result);
+          } finally { response.off('close', cancel); }
+          return;
+        }
+        if (path === '/api/translations' && method === 'GET') {
+          const query = url.searchParams.get('q')?.trim() || '';
+          if (query.length > 120) throw new AppError(400, 'INVALID_INPUT', 'Search must contain at most 120 characters.');
+          send(response, 200, await repo.translations(userId, { query, offset: pageOffset(url), favourites: url.searchParams.get('favourites') === 'true' })); return;
+        }
+        if (path === '/api/translations/favourite' && method === 'POST') {
+          const body = await readJSON(request);
+          if (typeof body.favourite !== 'boolean') throw new AppError(400, 'INVALID_INPUT', 'Choose whether to favourite this translation.');
+          await repo.favouriteTranslation(userId, textField(body.id, 'Translation ID', 100), body.favourite);
+          send(response, 200, { ok: true }); return;
+        }
+        if (path === '/api/notifications' && method === 'GET') {
+          send(response, 200, await repo.notifications(userId, pageOffset(url))); return;
+        }
+        if (path === '/api/notifications/read' && method === 'POST') {
+          const body = await readJSON(request);
+          await repo.readNotification(userId, textField(body.id, 'Notification ID', 100));
+          send(response, 200, { ok: true }); return;
+        }
         if (method === 'GET' && path === '/api/dashboard') {
-          const plan = repo.plan(userId, profile.language);
+          const stats = await repo.stats(userId, profile.language);
+          const analytics = await repo.analytics(userId, profile, stats.dueWords);
+          const plan = await repo.plan(userId, profile.language);
           if (plan) delete plan.memory;
-          send(response, 200, { user: repo.user(userId), profile, stats: repo.stats(userId, profile.language),
-            vocabulary: repo.vocabulary(userId, profile.language), plan,
-            insights: repo.insights(userId, profile.language),
-            profiles:repo.profiles(userId), preferences:repo.preferences(userId), toolHistory:repo.toolHistory(userId),
-            conversation: repo.conversation(userId, profile.language), activity: publicActivity(repo.latestActivity(userId, profile.language)),
-            attempts: repo.attempts(userId, profile.language).map(row => ({ ...row, result: redactResults(row.result) })),
-            runs: repo.runs(userId) }); return;
+          send(response, 200, { user: await repo.user(userId), profile, stats, analytics, notifications: await repo.notifications(userId),
+            vocabulary: await repo.vocabulary(userId, profile.language), plan,
+            insights: await repo.insights(userId, profile.language),
+            profiles:await repo.profiles(userId), preferences:await repo.preferences(userId), toolHistory:await repo.toolHistory(userId),
+            conversation: await repo.conversation(userId, profile.language), activity: publicActivity(await repo.latestActivity(userId, profile.language)),
+            attempts: (await repo.attempts(userId, profile.language)).map(row => ({ ...row, result: redactResults(row.result) })),
+            runs: await repo.runs(userId) }); return;
         }
-        if (method === 'GET' && path === '/api/runs') { send(response, 200, { runs: repo.runs(userId) }); return; }
-        if (method === 'GET' && path === '/api/profiles') { send(response,200,{ profiles:repo.profiles(userId), activeLanguage:profile.language }); return; }
-        if (method === 'POST' && path === '/api/profiles') { send(response,200,{ profile:repo.addProfile(userId,profileInput(await readJSON(request))) }); return; }
+        if (method === 'GET' && path === '/api/runs') { send(response, 200, { runs: await repo.runs(userId) }); return; }
+        if (method === 'GET' && path === '/api/profiles') { send(response,200,{ profiles:await repo.profiles(userId), activeLanguage:profile.language }); return; }
+        if (method === 'POST' && path === '/api/profiles') { send(response,200,{ profile:await repo.addProfile(userId,profileInput(await readJSON(request))) }); return; }
         if (method === 'POST' && path === '/api/profiles/select') {
-          const body = await readJSON(request); send(response,200,{ profile:repo.selectProfile(userId,textField(body.language,'Language',100)) }); return;
+          const body = await readJSON(request); send(response,200,{ profile:await repo.selectProfile(userId,textField(body.language,'Language',100)) }); return;
         }
-        if (method === 'POST' && path === '/api/preferences') { send(response,200,{ preferences:repo.updatePreferences(userId,preferenceInput(await readJSON(request))) }); return; }
+        if (method === 'POST' && path === '/api/preferences') { send(response,200,{ preferences:await repo.updatePreferences(userId,preferenceInput(await readJSON(request))) }); return; }
         if (method === 'GET' && path === '/api/search') {
           const query = textField(url.searchParams.get('q'),'Search query',120).toLowerCase();
           const results = [...toolCatalog.filter(tool => `${tool.name} ${tool.description} ${tool.category}`.toLowerCase().includes(query)).map(tool => ({ type:'tool',id:tool.id,title:tool.name,description:tool.description,route:'tools' })),
             ...learningResources.filter(resource => `${resource.title} ${resource.description} ${resource.tags.join(' ')}`.toLowerCase().includes(query)).map(resource => ({ type:'resource',id:resource.id,title:resource.title,description:resource.description,route:'practice' })),
-            ...repo.profiles(userId).filter(item => `${item.language} ${languageMap[item.language]?.native}`.toLowerCase().includes(query)).map(item => ({ type:'profile',id:item.language,title:`${item.language} learning profile`,description:`${item.level} · ${item.goal}`,route:'profile',language:item.language })),
-            ...repo.search(userId,query)].slice(0,40);
+            ...(await repo.profiles(userId)).filter(item => `${item.language} ${languageMap[item.language]?.native}`.toLowerCase().includes(query)).map(item => ({ type:'profile',id:item.language,title:`${item.language} learning profile`,description:`${item.level} · ${item.goal}`,route:'profile',language:item.language })),
+            ...await repo.search(userId,query)].slice(0,40);
           send(response,200,{ results }); return;
         }
         if (method === 'GET' && path === '/api/activity') {
           const language = url.searchParams.get('language') || profile.language;
           const id = textField(url.searchParams.get('id'),'Activity ID',100);
-          send(response,200,{ activity:publicActivity(repo.activity(userId,language,id)) }); return;
+          send(response,200,{ activity:publicActivity(await repo.activity(userId,language,id)) }); return;
         }
         if (method === 'POST' && path === '/api/profile') {
           const input = profileInput(await readJSON(request));
-          send(response, 200, { profile: repo.updateProfile(userId, input) }); return;
+          send(response, 200, { profile: await repo.updateProfile(userId, input) }); return;
         }
         if (method === 'POST' && (path.startsWith('/api/workflows/') || path.startsWith('/api/tools/'))) {
           limiter.take(`workflow:${userId}`, 60, 3600000);

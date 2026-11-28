@@ -17,7 +17,7 @@ export function outputFor(id, task = {}) {
     writing:{revisedText:'A clear, natural test sentence.',explanation:'The writing is clearer.',changes:['Improved sentence clarity.'],alternatives:['A natural alternative.'],memory},
     document:{translatedText:'Translated document section.',summary:'A short document section.',glossary:[{source:'hello',target:'greeting'}],warnings:[],memory},
     culture:{explanation:'A polite everyday greeting.',expressions:[],notes:[],memory},
-    tutor: { reply: '¡Hola! ¿Quieres un café?', nextPrompt: 'What would you like to order?', memory },
+    tutor: { reply: '¡Hola! ¿Quieres un café?', nextPrompt: 'What would you like to order?', sections: { explanation: 'Use the polite conditional.', example: 'Me gustaría un café.', feedback: 'Try a response to get feedback.', recommendation: 'Practise ordering a drink.' }, memory },
     speaking: { feedback: 'The transcript contains a useful ordering phrase. Pronunciation is only measured if audio scores are supplied.', strengths: ['A clear ordering phrase'], improvements: ['Add a polite question'], exercises: ['Practice: ¿Me puedes traer un café?'], memory },
     grammar: { explanation: 'Use tengo with yo.', corrections: [{ original: 'Yo tener café', corrected: 'Yo tengo café', explanation: 'Conjugate tener for yo.', topic: 'Present tense' }], exercises: [question], memory },
     vocabulary: { words: [{ term: 'café', translation: 'coffee', example: 'Quiero un café.', tags: ['food'] }], advice: 'Use café in your next conversation.', memory },

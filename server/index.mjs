@@ -7,8 +7,16 @@ import { createApplication } from './app.mjs';
 import { TranslationService } from './ai/translation.mjs';
 import { OCRService } from './ai/ocr.mjs';
 
-const repository = new Repository(config.databasePath);
-repository.recoverInterruptedRuns();
+let repository;
+try {
+  repository = config.supabase.url ? (await import('./postgres.mjs')).connectPostgres(config.supabase) : new Repository(config.databasePath);
+  await repository.recoverInterruptedRuns();
+}
+catch (error) {
+  console.error('Database startup failed:', error.code || error.name, 'Check your connection settings, schema migrations, and runtime role membership.');
+  await repository?.close();
+  process.exit(1);
+}
 const ai = new AIService(config.ai);
 const speech = new SpeechService(config.speech);
 const translation = new TranslationService(config.translation);
@@ -18,12 +26,13 @@ const server = createApplication({ config, repository, ai, speech, translation, 
 server.listen(config.port, config.host, () => {
   console.log(`Language Tutor Bot: http://${config.host}:${config.port}`);
   console.log(`AI agents: ${ai.status().configured ? `configured (${config.ai.provider})` : 'not configured — the product preview contains labeled sample data'}`);
+  console.log(`Persistence: ${config.supabase.url ? 'Supabase PostgreSQL' : 'local SQLite'}`);
   console.log(`Speech analysis: ${speech.status().configured ? `configured (${config.speech.provider})` : 'not configured'}`);
 });
 let stopping = false;
 function stop() {
   if (stopping) return; stopping = true;
-  server.close(() => { repository.close(); process.exit(0); });
+  server.close(async () => { await repository.close(); process.exit(0); });
   setTimeout(() => process.exit(0), 5000).unref();
 }
 process.on('SIGINT', stop);

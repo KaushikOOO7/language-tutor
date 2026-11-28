@@ -3,6 +3,10 @@ import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { AppError } from './errors.mjs';
+import { SQLiteGuideStore, searchPattern } from './guide-store.mjs';
+import { languageProfileValues, learningWrites } from './learning/commit.mjs';
+import { summarizeLearning } from './learning/analytics.mjs';
+import { translationTools } from '../public/catalog.js';
 import { languageMap } from '../public/languages.js';
 
 const parse = (value, fallback = null) => value ? JSON.parse(value) : fallback;
@@ -108,8 +112,35 @@ export class Repository {
       CREATE INDEX IF NOT EXISTS due_vocabulary ON vocabulary(user_id, language, due_at);
       CREATE INDEX IF NOT EXISTS conversation_history ON messages(user_id, language, created_at);
       CREATE INDEX IF NOT EXISTS run_history ON agent_runs(user_id, started_at);
-      PRAGMA user_version = 2;
+      CREATE TABLE IF NOT EXISTS conversations (
+        id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        title TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+        UNIQUE (id, user_id)
+      );
+      CREATE INDEX IF NOT EXISTS guide_history ON conversations(user_id, updated_at DESC, id DESC);
     `);
+    this.transaction(() => {
+      const columns = this.db.prepare('PRAGMA table_info(messages)').all().map(row => row.name);
+      if (!columns.includes('conversation_id')) {
+        this.db.exec(`ALTER TABLE messages ADD COLUMN conversation_id TEXT REFERENCES conversations(id) ON DELETE CASCADE;
+          ALTER TABLE messages ADD COLUMN position INTEGER;
+          ALTER TABLE messages ADD COLUMN metadata TEXT;
+          ALTER TABLE messages ADD COLUMN updated_at TEXT;`);
+      }
+      if (!columns.includes('tutor_sections')) this.db.exec('ALTER TABLE messages ADD COLUMN tutor_sections TEXT;');
+      const toolColumns = this.db.prepare('PRAGMA table_info(tool_history)').all().map(row => row.name);
+      if (!toolColumns.includes('favourite')) this.db.exec('ALTER TABLE tool_history ADD COLUMN favourite INTEGER NOT NULL DEFAULT 0;');
+      this.db.exec(`CREATE TABLE IF NOT EXISTS notifications (
+        id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        activity_id TEXT NOT NULL REFERENCES activities(id) ON DELETE CASCADE, title TEXT NOT NULL,
+        created_at TEXT NOT NULL, read_at TEXT, UNIQUE(user_id, activity_id)
+      );
+        CREATE INDEX IF NOT EXISTS notification_history ON notifications(user_id, created_at DESC, id DESC);
+        CREATE INDEX IF NOT EXISTS user_tool_history ON tool_history(user_id, tool, created_at DESC, id DESC);`);
+      this.db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS guide_message_order ON messages(conversation_id, position) WHERE conversation_id IS NOT NULL;
+        PRAGMA user_version = 4;`);
+    });
+    this.guide = new SQLiteGuideStore(this);
   }
   close() { this.db.close(); }
   transaction(fn) {
@@ -143,12 +174,10 @@ export class Repository {
       dialect: '', accent: languageMap[selected]?.locale || '', teachingStyle: 'supportive', trainingFocus: 'general', ...parse(saved?.preferences, {}) };
   }
   storeLanguageProfile(userId, profile) {
-    const preferences = { dialect: profile.dialect || '', accent: profile.accent || languageMap[profile.language]?.locale || '',
-      teachingStyle: profile.teachingStyle || 'supportive', trainingFocus: profile.trainingFocus || 'general' };
     this.db.prepare(`INSERT INTO language_profiles VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(user_id, language)
       DO UPDATE SET native_language = excluded.native_language, level = excluded.level, goal = excluded.goal,
       daily_minutes = excluded.daily_minutes, preferences = excluded.preferences, updated_at = excluded.updated_at`)
-      .run(userId, profile.language, profile.nativeLanguage, profile.level, profile.goal, profile.dailyMinutes, JSON.stringify(preferences), now());
+      .run(...languageProfileValues(userId, profile), now());
   }
   profiles(userId) {
     return this.db.prepare('SELECT language FROM language_profiles WHERE user_id = ? ORDER BY updated_at DESC').all(userId)
@@ -198,8 +227,8 @@ export class Repository {
   }
   removeSession(tokenHash) { this.db.prepare('DELETE FROM sessions WHERE token_hash = ?').run(tokenHash); }
   conversation(userId, language) {
-    return this.db.prepare('SELECT role, content, created_at FROM (SELECT rowid AS seq, role, content, created_at FROM messages WHERE user_id = ? AND language = ? ORDER BY rowid DESC LIMIT 20) ORDER BY seq')
-      .all(userId, language);
+    return this.db.prepare('SELECT role, content, created_at, tutor_sections FROM (SELECT rowid AS seq, role, content, created_at, tutor_sections FROM messages WHERE user_id = ? AND language = ? AND conversation_id IS NULL ORDER BY rowid DESC LIMIT 20) ORDER BY seq')
+      .all(userId, language).map(({ tutor_sections, ...row }) => ({ ...row, ...(tutor_sections ? { sections: parse(tutor_sections) } : {}) }));
   }
   plan(userId, language) {
     const row = this.db.prepare('SELECT * FROM learning_plans WHERE user_id = ? AND language = ? ORDER BY rowid DESC LIMIT 1').get(userId, language);
@@ -238,6 +267,42 @@ export class Repository {
     return { sessions: rows.length, streak, weeklyMinutes: Math.round(rows.filter(row => Date.parse(row.created_at) >= weekStart).reduce((sum, row) => sum + row.duration_seconds, 0) / 60),
       totalWords: counts.total, dueWords: counts.due || 0, practicedWords: counts.practiced || 0, week,
       recentScores: rows.filter(row => row.score !== null).slice(0, 7).map(row => ({ score: row.score, kind: row.kind, date: row.created_at })) };
+  }
+  analytics(userId, profile, dueWords) {
+    const scope = [userId, profile.language];
+    const activity = this.db.prepare(`SELECT substr(created_at, 1, 10) AS day, count(*) AS attempts, sum(duration_seconds) AS seconds
+      FROM attempts WHERE user_id = ? AND language = ? GROUP BY day`).all(...scope);
+    const evidence = this.db.prepare(`SELECT a.kind, a.result, a.created_at, json_extract(l.content, '$.skill') AS skill
+      FROM attempts a LEFT JOIN activities l ON l.id = a.activity_id AND l.user_id = a.user_id AND l.language = a.language
+      WHERE a.user_id = ? AND a.language = ? AND a.created_at >= date('now', 'start of month', '-1 month')
+        AND a.kind IN ('quiz','speaking','listening','writing')`).all(...scope);
+    const words = this.db.prepare("SELECT count(*) AS total FROM vocabulary WHERE user_id = ? AND language = ? AND created_at >= date('now', 'start of month')").get(...scope).total;
+    const lessons = this.db.prepare("SELECT count(*) AS total FROM activities WHERE user_id = ? AND language = ? AND kind = 'lesson' AND completed_at IS NOT NULL").get(...scope).total;
+    const grammarChecks = this.db.prepare("SELECT count(*) AS total FROM tool_history WHERE user_id = ? AND language = ? AND tool = 'grammar-check'").get(...scope).total;
+    const upcoming = this.db.prepare("SELECT id, content FROM activities WHERE user_id = ? AND language = ? AND kind = 'lesson' AND completed_at IS NULL ORDER BY rowid DESC LIMIT 1").get(...scope);
+    return summarizeLearning({ activity, evidence, words, lessons, dueWords, grammarChecks, upcoming, profile });
+  }
+  notifications(userId, offset = 0) {
+    const rows = this.db.prepare('SELECT id, title, created_at AS createdAt, read_at AS readAt FROM notifications WHERE user_id = ? ORDER BY created_at DESC, id DESC LIMIT 21 OFFSET ?').all(userId, offset);
+    const unread = this.db.prepare('SELECT count(*) AS total FROM notifications WHERE user_id = ? AND read_at IS NULL').get(userId).total;
+    return { notifications: rows.slice(0, 20), unread, nextOffset: rows.length > 20 ? offset + 20 : null };
+  }
+  readNotification(userId, id) {
+    if (!this.db.prepare('UPDATE notifications SET read_at = coalesce(read_at, ?) WHERE id = ? AND user_id = ?').run(now(), id, userId).changes) {
+      throw new AppError(404, 'NOTIFICATION_NOT_FOUND', 'This notification was not found.');
+    }
+  }
+  translations(userId, { query, offset, favourites }) {
+    const pattern = searchPattern(query);
+    const rows = this.db.prepare(`SELECT * FROM tool_history WHERE user_id = ? AND tool IN (${translationTools.map(() => '?').join(',')})
+      AND (? = 0 OR favourite = 1) AND (? = '' OR lower(input) LIKE lower(?) ESCAPE '\\' OR lower(result) LIKE lower(?) ESCAPE '\\')
+      ORDER BY created_at DESC, id DESC LIMIT 21 OFFSET ?`).all(userId, ...translationTools, Number(favourites), query, pattern, pattern, offset);
+    return { translations: rows.slice(0, 20).map(mapToolRecord), nextOffset: rows.length > 20 ? offset + 20 : null };
+  }
+  favouriteTranslation(userId, id, favourite) {
+    const changed = this.db.prepare(`UPDATE tool_history SET favourite = ? WHERE id = ? AND user_id = ?
+      AND tool IN (${translationTools.map(() => '?').join(',')})`).run(Number(favourite), id, userId, ...translationTools).changes;
+    if (!changed) throw new AppError(404, 'TRANSLATION_NOT_FOUND', 'This translation was not found.');
   }
   attempts(userId, language) {
     return this.db.prepare('SELECT id, activity_id, kind, result, score, created_at FROM attempts WHERE user_id = ? AND language = ? ORDER BY rowid DESC LIMIT 12')
@@ -292,8 +357,8 @@ export class Repository {
           .map(step => ({ agent: step.agent, status: step.status, startedAt: step.started_at, finishedAt: step.finished_at, errorCode: step.error_code })) }));
   }
   toolHistory(userId) {
-    return this.db.prepare('SELECT id, language, tool, input, result, created_at FROM tool_history WHERE user_id = ? ORDER BY rowid DESC LIMIT 15').all(userId)
-      .map(row => ({ id: row.id, language: row.language, tool: row.tool, input: parse(row.input), result: parse(row.result), createdAt: row.created_at }));
+    return this.db.prepare('SELECT id, language, tool, input, result, created_at, favourite FROM tool_history WHERE user_id = ? ORDER BY rowid DESC LIMIT 15').all(userId)
+      .map(mapToolRecord);
   }
   communication(userId, id) {
     const row = this.db.prepare('SELECT * FROM communication_sessions WHERE id = ? AND user_id = ?').get(id, userId);
@@ -309,62 +374,23 @@ export class Repository {
       .map(row => ({ type: 'lesson', id: row.id, title: parse(row.content).title, description: `${row.language} · ${row.kind}`, route: 'practice', language: row.language }));
     return [...words, ...lessons];
   }
-  saveLearning({ userId, language, outputs, kind, input, score, durationSeconds = 0, activityId, activity, review, runId, toolRecord, enrollProfile, communication }) {
+  saveLearning(input) {
     return this.transaction(() => {
-      if (enrollProfile && !this.db.prepare('SELECT 1 FROM language_profiles WHERE user_id = ? AND language = ?').get(userId, language)) this.storeLanguageProfile(userId, enrollProfile);
-      if (communication) {
-        this.db.prepare('INSERT OR IGNORE INTO communication_sessions VALUES (?, ?, ?, ?, ?)').run(communication.id, userId, communication.languageA, communication.languageB, now());
-        const turn = communication.turn;
-        this.db.prepare('INSERT INTO communication_turns VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
-          .run(randomUUID(), communication.id, userId, turn.speaker, turn.sourceLanguage, turn.targetLanguage, turn.transcript, turn.translation, turn.explanation, now());
+      const writes = learningWrites(input);
+      let step = writes.next();
+      while (!step.done) {
+        const [sql, values, mustChange] = step.value;
+        const { changes } = this.db.prepare(sql).run(...values);
+        if (mustChange && !changes) throw new AppError(409, 'LEARNING_CHANGED', 'This activity or review has already been updated.');
+        step = writes.next();
       }
-      for (const [agent, result] of Object.entries(outputs)) {
-        if (result.memory) this.db.prepare('INSERT INTO agent_memories VALUES (?, ?, ?, ?, ?) ON CONFLICT(user_id, language, agent) DO UPDATE SET memory = excluded.memory, updated_at = excluded.updated_at')
-          .run(userId, language, agent, JSON.stringify(result.memory), now());
-      }
-      if (outputs.learningPath) this.db.prepare('INSERT INTO learning_plans VALUES (?, ?, ?, ?, ?)').run(randomUUID(), userId, language, JSON.stringify(outputs.learningPath), now());
-      if (outputs.progress) this.db.prepare('INSERT INTO learner_insights VALUES (?, ?, ?, ?) ON CONFLICT(user_id, language) DO UPDATE SET insights = excluded.insights, updated_at = excluded.updated_at')
-        .run(userId, language, JSON.stringify(outputs.progress), now());
-      for (const word of outputs.vocabulary?.words || []) {
-        this.db.prepare(`INSERT INTO vocabulary (id, user_id, language, term, normalized_term, translation, example, tags, due_at, created_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(user_id, language, normalized_term)
-          DO UPDATE SET translation = excluded.translation, example = excluded.example, tags = excluded.tags`)
-          .run(randomUUID(), userId, language, word.term, word.term.normalize('NFKC').toLocaleLowerCase(), word.translation, word.example, JSON.stringify(word.tags), now(), now());
-      }
-      let savedActivity;
-      if (activity) {
-        const id = randomUUID();
-        this.db.prepare('INSERT INTO activities VALUES (?, ?, ?, ?, ?, ?, NULL)').run(id, userId, language, activity.kind, JSON.stringify(activity), now());
-        savedActivity = this.activity(userId, language, id);
-      }
-      if (toolRecord) {
-        if (savedActivity) toolRecord.result.practiceActivityId = savedActivity.id;
-        this.db.prepare('INSERT INTO tool_history VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
-          .run(randomUUID(), userId, language, toolRecord.tool, JSON.stringify(toolRecord.input), JSON.stringify(toolRecord.result), runId, now());
-      }
-      if (kind) {
-        const id = randomUUID();
-        const result = { ...outputs };
-        if (input.speechEvidence) result.speechEvidence = input.speechEvidence;
-        if (input.objectiveResults) result.objectiveResults = input.objectiveResults;
-        this.db.prepare('INSERT INTO attempts VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
-          .run(id, userId, language, kind, activityId || null, JSON.stringify(input), JSON.stringify(result), score === undefined ? outputs.assessment?.score ?? null : score, durationSeconds, now());
-      }
-      if (kind === 'conversation') {
-        for (const [role, content] of [['user', input.message], ['assistant', outputs.tutor.reply]]) {
-          this.db.prepare('INSERT INTO messages VALUES (?, ?, ?, ?, ?, ?)').run(randomUUID(), userId, language, role, content, now());
-        }
-      }
-      if (activityId) this.db.prepare('UPDATE activities SET completed_at = ? WHERE id = ? AND user_id = ? AND language = ?').run(now(), activityId, userId, language);
-      if (review) {
-        this.db.prepare('UPDATE vocabulary SET ease = ?, repetitions = ?, interval_days = ?, due_at = ? WHERE id = ? AND user_id = ? AND language = ?')
-          .run(review.ease, review.repetitions, review.intervalDays, review.dueAt, review.wordId, userId, language);
-        this.db.prepare('INSERT INTO reviews VALUES (?, ?, ?, ?, ?, ?)').run(randomUUID(), review.wordId, userId, review.rating, review.intervalDays, now());
-      }
-      this.finishRun(runId);
-      return savedActivity;
+      return step.value;
     });
   }
+}
+
+function mapToolRecord(row) {
+  return { id: row.id, language: row.language, tool: row.tool, input: parse(row.input), result: parse(row.result), createdAt: row.created_at, favourite: Boolean(row.favourite) };
 }
 
 export function publicActivity(activity) {

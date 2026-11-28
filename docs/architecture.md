@@ -18,7 +18,7 @@ flowchart TD
     T --> Local[UTF-8 and DOCX extraction / public web text]
     A --> Commit[Atomic learning and tool result commit]
     T --> Commit
-    Commit --> DB[(SQLite learner database)]
+    Commit --> DB[(SQLite or Supabase PostgreSQL)]
     DB --> C
     O --> Audit[Actual workflow and service step records]
     Audit --> UI
@@ -66,4 +66,4 @@ Device text-to-speech is a native browser capability. It does not pretend to inv
 
 Tests use named test providers, fixture text, and synthetic audio; no test adapter is selectable in production. Live model quality, paid provider connectivity, microphone hardware, camera hardware, installed device voices, and each provider's language coverage require external configuration and actual device testing.
 
-The deployment remains one Node process with SQLite. Distributed queues, multi-instance storage, full document layout reconstruction, continuous interpretation, and official exam certification are future work. The repository, agent definitions, and service adapters provide the boundaries for adding those capabilities without disconnected chatbots.
+SQLite is the local default. The Supabase repository uses the same learning transaction and an owner-scoped PostgreSQL role. Distributed rate limiting, full document layout reconstruction, continuous interpretation, and official exam certification are future work. See the [upgrade audit and Supabase setup](ecosystem-upgrade.md).

@@ -14,31 +14,31 @@ export async function passwordRecord(password) {
 export async function verifyPassword(password, user) {
   const hash = await derive(password, user?.password_salt || 'nonexistent-account-salt', 64);
   const expected = user ? Buffer.from(user.password_hash, 'hex') : Buffer.alloc(64);
-  return timingSafeEqual(hash, expected) && Boolean(user);
+  return expected.length === hash.length && timingSafeEqual(hash, expected) && Boolean(user);
 }
 function sessionToken(request) {
   const match = (request.headers.cookie || '').match(/(?:^|;\s*)lt_session=([a-f0-9]{64})(?:;|$)/);
   return match?.[1];
 }
-export function authenticate(repo, request) {
+export async function authenticate(repo, request) {
   const token = sessionToken(request);
   if (!token) return null;
-  return repo.session(tokenHash(token))?.user_id || null;
+  return (await repo.session(tokenHash(token)))?.user_id || null;
 }
-export function requireUser(repo, request) {
-  const userId = authenticate(repo, request);
+export async function requireUser(repo, request) {
+  const userId = await authenticate(repo, request);
   if (!userId) throw new AppError(401, 'AUTH_REQUIRED', 'Sign in to use your personal learning workspace.');
   return userId;
 }
-export function createSession(repo, userId, response, secure) {
+export async function createSession(repo, userId, response, secure) {
   const token = randomBytes(32).toString('hex');
   const maxAge = 30 * 86400;
-  repo.addSession(tokenHash(token), userId, new Date(Date.now() + maxAge * 1000).toISOString());
+  await repo.addSession(tokenHash(token), userId, new Date(Date.now() + maxAge * 1000).toISOString());
   response.setHeader('Set-Cookie', `${cookieName}=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAge}${secure ? '; Secure' : ''}`);
 }
-export function logout(repo, request, response, secure) {
+export async function logout(repo, request, response, secure) {
   const token = sessionToken(request);
-  if (token) repo.removeSession(tokenHash(token));
+  if (token) await repo.removeSession(tokenHash(token));
   response.setHeader('Set-Cookie', `${cookieName}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0${secure ? '; Secure' : ''}`);
 }
 

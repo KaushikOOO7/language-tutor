@@ -12,8 +12,8 @@ export const agents = {
   ...languageAgents,
   tutor: {
     name: 'AI Language Tutor Agent', description: 'Natural conversation, adapted to your level.',
-    instructions: 'Conduct a natural, encouraging conversation. Respond to the learner and keep it moving with one useful question. Use recent conversation history for continuity. Never answer on behalf of the learner. Return a short nextPrompt the learner could respond to.',
-    schema: obj({ reply: str(6000), nextPrompt: str(600), memory }),
+    instructions: 'Conduct a natural, encouraging conversation. Respond to the learner and keep it moving with one useful question. Use the saved preferred target and native languages, and the learner’s CEFR level. For A1/A2 use plain language and one small example; for B1/B2 explain useful patterns; for C1/C2 explain nuance and register. Use recent history and genuine mistakes to adapt. Never answer on behalf of the learner. Return a brief conversational reply plus a concise explanation, a real-world example, one practice question (nextPrompt), feedback grounded in the learner’s latest response, and one next learning recommendation. When there is no answer to assess, invite the learner to attempt the exercise.',
+    schema: obj({ reply: str(6000), nextPrompt: str(600), sections: obj({ explanation: str(2500), example: str(1500), feedback: str(2000), recommendation: str(1000) }), memory }),
   },
   speaking: {
     name: 'Speaking Agent', description: 'Speech, pronunciation, and speaking feedback.',

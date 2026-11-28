@@ -3,13 +3,14 @@ import { renderShell, routes, escapeHTML as e } from './views.js';
 import { icon } from './icons.js';
 import { Recorder, speak } from './audio.js';
 import { routeTools, routeFor, languageOptions } from './eco-views.js';
-import { toolCatalog, learningResources } from './catalog.js';
+import { toolCatalog, learningResources, translationTools } from './catalog.js';
 import { languageMap } from './languages.js';
+import { LinguaGuide } from './linguaguide.js';
 
 const app = document.querySelector('#app');
 const modal = document.querySelector('#modal');
 const state = {
-  route: routes[location.hash.slice(1)] ? location.hash.slice(1) : 'dashboard',
+  route: Object.hasOwn(routes, location.hash.slice(1)) ? location.hash.slice(1) : 'dashboard',
   data: structuredClone(sample), status: { ai: { configured: false }, speech: { configured: false }, agents: [] },
   demo: true, busy: false, practiceKind: 'lesson', result: null, flashRevealed: false, mobileOpen: false,
   error: null, draft: '', recording: false, audioBase64: null,
@@ -51,7 +52,21 @@ async function api(path, body) {
   }
   return result;
 }
+const guide = new LinguaGuide(document.querySelector('#linguaguide'), {
+  api, notify: toast, showAuth: () => showAuth('login'),
+  getPage: () => ({ page: state.route, tool: state.selectedTool }),
+  startActivity: kind => {
+    if (!['lesson', 'grammar', 'speaking', 'listening', 'writing'].includes(kind) || state.busy || state.recording || state.recordingPending || state.uploadPending || state.cameraPending) return false;
+    generate(kind).catch(error => toast(error.message));
+    return true;
+  },
+  openFeature: (route, tool) => {
+    if (!Object.hasOwn(routes, route) || (tool && !toolCatalog.some(item => item.id === tool))) return false;
+    return tool ? openTool(tool) : navigate(route);
+  },
+});
 function render() {
+  guide.setUser(state.demo ? null : state.data.user.id);
   applyTheme();
   app.innerHTML = renderShell(state);
   const video = document.querySelector('#camera-feed'); if (video && cameraStream) video.srcObject = cameraStream;
@@ -79,15 +94,16 @@ function resetPrivateState() {
   closeCamera();
 }
 function navigate(route) {
-  if (state.busy || state.recording || state.recordingPending || state.uploadPending || state.cameraPending) { toast('Finish the current activity before moving to another page.'); return; }
+  if (state.busy || state.recording || state.recordingPending || state.uploadPending || state.cameraPending) { toast('Finish the current activity before moving to another page.'); return false; }
   state.route = route; state.mobileOpen = false; state.error = null; location.hash = route; resetTimer();
   closeCamera();
   state.selectedTool = routeTools[route] || null; render();
   window.scrollTo({ top: 0, behavior: 'instant' });
+  return true;
 }
 window.addEventListener('hashchange', () => {
   const route = location.hash.slice(1);
-  if (routes[route] && route !== state.route) {
+  if (Object.hasOwn(routes, route) && route !== state.route) {
     if (state.busy || state.recording || state.recordingPending) { history.replaceState(null, '', `#${state.route}`); return; }
     navigate(route);
   }
@@ -161,7 +177,7 @@ async function generate(kind = state.practiceKind, focus = '') {
   state.practiceKind = kind; state.result = null; state.completedActivityId = null; state.audioBase64 = null; state.activityAnswers = []; state.writingDraft = '';
   navigate('practice');
   const actualKind = kind === 'grammar' ? 'quiz' : kind;
-  await runWorkflow('createActivity', { kind: actualKind, focus: focus || (kind === 'grammar' ? 'Grammar patterns from my recent mistakes' : undefined) });
+  await runWorkflow('createActivity', { kind: actualKind, skill: kind === 'grammar' ? 'grammar' : undefined, focus: focus || (kind === 'grammar' ? 'Grammar patterns from my recent mistakes' : undefined) });
 }
 
 function modalHeader(title, description) {
@@ -210,11 +226,12 @@ function currentToolResult() {
   return (state.toolResult?.tool === id ? state.toolResult.toolResult : null) || state.data.toolHistory?.find(item => item.tool === id)?.result;
 }
 function openTool(id) {
-  if (state.busy || state.recording || state.recordingPending || state.uploadPending || state.cameraPending) { toast('Finish your current activity first.'); return; }
+  if (state.busy || state.recording || state.recordingPending || state.uploadPending || state.cameraPending) { toast('Finish your current activity first.'); return false; }
   const draft = state.toolDraft;
   navigate(routeFor(id)); state.selectedTool = id; state.toolResult = null; state.toolDraft = null; state.toolUpload = null; state.toolAudioBase64 = null;
   if (id === 'live-conversation' && draft?.sourceLanguage && draft?.targetLanguage) state.toolDraft = { sourceLanguage:draft.sourceLanguage,targetLanguage:draft.targetLanguage,learn:false };
   render();
+  return true;
 }
 function closeCamera() {
   cameraStream?.getTracks().forEach(track => track.stop()); cameraStream = null; state.cameraActive = false;
@@ -234,13 +251,49 @@ async function handleEcosystemAction(action,target) {
   else if (action === 'all-tools') { navigate('tools'); state.selectedTool = null; state.toolResult = null; render(); }
   else if (action === 'tool-category') { state.toolCategory = target.dataset.category; render(); }
   else if (action === 'open-path') navigate('path');
-  else if (action === 'learning-resource') { const resource = learningResources.find(item => item.id === target.dataset.resource); if (resource) await generate(resource.kind,resource.focus); }
+  else if (action === 'learning-resource') { const resource = learningResources.find(item => item.id === target.dataset.resource); if (resource) await generate(resource.id === 'grammar' ? 'grammar' : resource.kind,resource.focus); }
   else if (action === 'search') showSearch();
+  else if (action === 'translation-history') showHistory('translations');
+  else if (action === 'notifications') showHistory('notifications');
+  else if (action === 'history-more') await loadHistory(Number(target.dataset.offset));
+  else if (action === 'history-select') {
+    const entry = historyPanel?.rows.find(row => row.id === target.dataset.id);
+    if (!entry || !translationTools.includes(entry.tool) || !openTool(entry.tool)) return true;
+    state.toolDraft = { ...entry.input, ...(entry.input.sourceUrl ? { url: entry.input.sourceUrl } : {}) };
+    state.toolResult = { tool: entry.tool, toolResult: entry.result, toolRecordId: entry.id, favourite: entry.favourite };
+    modal.close();
+    render();
+  }
+  else if (action === 'favourite-translation') {
+    const id = target.dataset.id;
+    const item = historyPanel?.rows.find(row => row.id === id) || state.data.toolHistory?.find(row => row.id === id) || state.toolResult;
+    const favourite = !item?.favourite;
+    await api('/api/translations/favourite', { id, favourite });
+    for (const row of state.data.toolHistory || []) if (row.id === id) row.favourite = favourite;
+    if (state.toolResult?.toolRecordId === id) state.toolResult.favourite = favourite;
+    if (modal.open && historyPanel?.kind === 'translations') await loadHistory();
+    render();
+    toast(favourite ? 'Saved to favourites.' : 'Removed from favourites.');
+  }
+  else if (action === 'read-notification') {
+    await api('/api/notifications/read', { id: target.dataset.id });
+    await loadHistory();
+    render();
+  }
+  else if (action === 'share-translation') {
+    const result = currentToolResult();
+    if (!result) return true;
+    try {
+      if (navigator.share && (!navigator.canShare || navigator.canShare({ text: result.text }))) await navigator.share({ text: result.text });
+      else if (navigator.clipboard?.writeText) { await navigator.clipboard.writeText(result.text); toast('Translation copied to share.'); }
+      else throw new Error('Sharing is unavailable on this device. Select and copy the translation.');
+    } catch (error) { if (error.name !== 'AbortError') throw error; }
+  }
   else if (action === 'search-result') {
     const result = state.searchResults[Number(target.dataset.index)]; if (!result) return true;
     modal.close();
     if (result.type === 'tool') openTool(result.id);
-    else if (result.type === 'resource') { const resource = learningResources.find(item => item.id === result.id); if (resource) await generate(resource.kind,resource.focus); }
+    else if (result.type === 'resource') { const resource = learningResources.find(item => item.id === result.id); if (resource) await generate(resource.id === 'grammar' ? 'grammar' : resource.kind,resource.focus); }
     else {
       if (result.language && result.language !== state.data.profile.language) await switchLanguage(result.language);
       navigate(result.route);
@@ -311,11 +364,65 @@ function toolFormFields(form) {
   if (!fields.sourceLanguage) fields.sourceLanguage = fields.targetLanguage;
   return fields;
 }
+let historyPanel;
+function showHistory(kind) {
+  historyPanel = { kind, rows: [], query: '', favourites: false, version: 0 };
+  const translations = kind === 'translations';
+  openModal(`${modalHeader(translations ? 'Translation history' : 'Notifications', translations ? 'Search, reopen, or favourite a translation.' : 'Updates from your learning activities.')}
+    ${translations ? '<form id="translation-history-form" class="history-controls"><input maxlength="120" name="q" aria-label="Search translations" placeholder="Search translations"><label class="checkbox-label"><input name="favourites" type="checkbox">Favourites</label><button class="btn btn-light">Search</button></form>' : ''}
+    <div id="history-items" aria-live="polite"></div>`);
+  loadHistory().catch(error => toast(error.message));
+}
+async function loadHistory(offset = 0) {
+  const panel = historyPanel;
+  const version = ++panel.version;
+  const container = document.querySelector('#history-items');
+  if (!container) return;
+  if (!offset) container.innerHTML = '<p class="small muted" role="status">Loading…</p>';
+  else { const more = container.querySelector('[data-action=history-more]'); if (more) more.disabled = true; }
+  const translations = panel.kind === 'translations';
+  try {
+    const query = new URLSearchParams({ offset, q: panel.query, favourites: panel.favourites });
+    const data = await api(`/api/${panel.kind}?${query}`);
+    if (historyPanel !== panel || version !== panel.version || !container.isConnected) return;
+    panel.rows = [...(offset ? panel.rows : []), ...data[panel.kind]];
+    if (!translations) state.data.notifications = { ...state.data.notifications, unread: data.unread };
+    container.innerHTML = panel.rows.length ? `<ul class="history-list">${panel.rows.map(row => {
+      const date = new Date(row.createdAt).toLocaleString();
+      const id = e(row.id);
+      if (!translations) return `<li><strong>${e(row.title)}</strong><p class="small muted">${e(date)}</p>${row.readAt ? '' : `<button class="btn btn-ghost" data-action="read-notification" data-id="${id}">Mark as read</button>`}</li>`;
+      const source = row.result.sourceLanguage === 'Auto' ? row.result.detectedLanguage || 'Auto' : row.result.sourceLanguage;
+      return `<li><button class="history-select" data-action="history-select" data-id="${id}"><strong dir="auto">${e(row.result.text.slice(0, 180))}</strong><span class="small muted">${e(source)} → ${e(row.result.targetLanguage)} · ${e(date)}</span></button>
+        <button class="btn btn-ghost" data-action="favourite-translation" data-id="${id}">${row.favourite ? 'Remove favourite' : 'Favourite'}</button></li>`;
+    }).join('')}</ul>` + (data.nextOffset !== null ? `<button class="btn btn-light" data-action="history-more" data-offset="${data.nextOffset}">Load more</button>` : '')
+      : `<p class="small muted">${translations ? 'No translations match this search.' : 'You have no notifications yet.'}</p>`;
+  } catch (error) {
+    if (version === panel.version && container.isConnected) container.innerHTML = `<p class="small" role="alert">${e(error.message)}</p><button class="btn btn-light" data-action="history-more" data-offset="${offset}">Retry</button>`;
+  }
+}
+document.addEventListener('submit', event => {
+  if (event.target.id !== 'translation-history-form') return;
+  event.preventDefault();
+  historyPanel.query = event.target.elements.q.value.trim();
+  historyPanel.favourites = event.target.elements.favourites.checked;
+  loadHistory().catch(error => toast(error.message));
+});
+modal.addEventListener('close', () => { historyPanel = null; });
+
 let searchVersion = 0;
 function showSearch() {
-  openModal(`${modalHeader('Find your next step.','Search language tools, learning resources, and your saved words and lessons.')}<div class="search-field">${icon('search')}<input id="universal-search" maxlength="120" placeholder="Try Kannada, grammar, travel, or a saved word…" aria-label="Search your language ecosystem"></div><div class="search-results" id="search-results"></div>`);
+  openModal(`${modalHeader('Find your next step.','Search tools and saved work, or describe what you’d like to do.')}` +
+    `<form id="command-form" class="search-field">${icon('search')}<input id="universal-search" maxlength="120" placeholder="Try saved words or help me practise English…" aria-label="Search or ask LinguaGuide" required><button class="btn btn-light" type="submit">Ask LinguaGuide</button></form><div class="search-results" id="search-results"></div>`);
   document.querySelector('#universal-search').focus(); updateSearch('');
 }
+document.addEventListener('submit', event => {
+  if (event.target.id !== 'command-form') return;
+  event.preventDefault();
+  const command = document.querySelector('#universal-search').value.trim();
+  if (!command) return;
+  modal.close();
+  guide.ask(command).catch(error => toast(error.message));
+});
 async function updateSearch(query) {
   const version = ++searchVersion; const q = query.trim().toLowerCase();
   const pages = Object.entries(routes).filter(([,entry]) => entry[1].toLowerCase().includes(q)).map(([route,entry]) => ({ type:'page',id:route,route,title:entry[1],description:'Open this page' }));
@@ -337,13 +444,14 @@ AI_API_KEY=your-server-api-key
 }
 
 document.addEventListener('click', async event => {
+  if (event.composedPath().includes(guide.root)) return;
   const routeButton = event.target.closest('[data-route]');
   if (routeButton) { navigate(routeButton.dataset.route); return; }
   const target = event.target.closest('[data-action]');
   if (!target || target.disabled) return;
   const action = target.dataset.action;
   try {
-    if (['language-picker','add-language','translation-preferences','switch-language','toggle-theme','open-tool','all-tools','tool-category','open-path','learning-resource','search','search-result','new-translation-conversation','open-tool-practice','tool-skill-practice','listen-tool-result','stop-voice','copy-tool-result','download-tool-result','record-tool','open-camera','capture-camera','close-camera'].includes(action)) {
+    if (['language-picker','add-language','translation-preferences','switch-language','toggle-theme','open-tool','all-tools','tool-category','open-path','learning-resource','search','translation-history','notifications','history-more','history-select','favourite-translation','read-notification','share-translation','search-result','new-translation-conversation','open-tool-practice','tool-skill-practice','listen-tool-result','stop-voice','copy-tool-result','download-tool-result','record-tool','open-camera','capture-camera','close-camera'].includes(action)) {
       await handleEcosystemAction(action,target); return;
     }
     if (action === 'close-modal') modal.close();
@@ -364,7 +472,14 @@ document.addEventListener('click', async event => {
     else if (action === 'generate') await generate(target.dataset.kind, target.dataset.focus);
     else if (action === 'build-plan') { if (authorize()) { navigate('path'); await runWorkflow('plan'); } }
     else if (action === 'analyze-progress') await runWorkflow('progress');
-    else if (action === 'recommended') { const rec = state.data.insights?.recommendation; if (rec) await generate(rec.kind, rec.reason); }
+    else if (action === 'recommended') {
+      const rec = state.data.analytics?.recommendation || state.data.insights?.recommendation;
+      if (rec?.activityId) {
+        const { activity } = await api(`/api/activity?id=${encodeURIComponent(rec.activityId)}`);
+        if (navigate('practice')) { state.data.activity = activity; state.practiceKind = activity.kind; render(); }
+      } else if (rec?.kind === 'vocabulary') navigate('vocabulary');
+      else if (rec) await generate(rec.kind, rec.focus || rec.reason);
+    }
     else if (action === 'reveal') { state.flashRevealed = true; render(); }
     else if (action === 'review') {
       const result = await runWorkflow('review', { wordId: target.dataset.word, rating: target.dataset.rating, durationSeconds: elapsed() });
@@ -493,7 +608,7 @@ document.addEventListener('submit',async event => {
       }
       closeCamera();
       const result = await runWorkflow('tool',payload);
-      if (result) { state.toolAudioBase64 = null; render(); }
+      if (result) { state.toolAudioBase64 = null; state.toolUpload = null; render(); }
     } catch (error) { toast(error.message); }
     return;
   }

@@ -4,16 +4,17 @@ An AI language ecosystem with **14 coordinated agents**, **17 language tools**, 
 
 The catalog includes Kannada, Hindi, Tamil, Telugu, Malayalam, Bengali, Marathi, Gujarati, Punjabi, Assamese, Odia, and additional Indian, global, and regional languages. Language and script choices are not a guarantee of model accuracy or speech/OCR availability; each external provider has its own coverage.
 
-Main navigation includes Home, Learn, AI Tutor, Translate, Speaking, Grammar, Vocabulary, Writing, Listening, Dictionary, Documents, Progress, and Profile. A dedicated Language Tools catalog organizes advanced tools. Search (Ctrl/Cmd K) finds tools, learning resources, language profiles, and the authenticated learner's saved words and activities.
+Main navigation includes Home, Learn, AI Tutor, Translate, Speaking, Grammar, Vocabulary, Writing, Listening, Dictionary, Documents, Progress, and Profile. A dedicated Language Tools catalog organizes advanced tools. Search (Ctrl/Cmd K) finds tools, learning resources, profiles, saved words, and activities. Use **Ask LinguaGuide** for a natural-language command. LinguaGuide shares the existing routes and AI provider and saves conversations for signed-in learners.
 
-See [the architecture and implemented phases](docs/architecture.md) for delegation, persistence, and service boundaries.
+See the [architecture](docs/architecture.md) and [enhancement audit and Supabase setup](docs/ecosystem-upgrade.md).
 
 ## Run locally
 
-Requires **Node.js 24 or newer**. No package installation or build step is needed.
+Requires **Node.js 24 or newer**. Install the locked dependencies before starting.
 
 ```powershell
 Copy-Item .env.example .env
+npm ci
 npm start
 ```
 
@@ -147,7 +148,9 @@ Data is scoped to both the authenticated learner and the target language. Each s
 server/
   app.mjs                  HTTP routes, authorization, input validation, static assets
   auth.mjs                 Scrypt passwords, hashed sessions, rate limits
-  database.mjs             SQLite persistence and atomic learning updates
+  database.mjs             Local SQLite repository
+  postgres.mjs             Supabase PostgreSQL repository with learner RLS
+  guide-api.mjs            Account-owned LinguaGuide sessions and messages
   agents/definitions.mjs   Core learning agents and the combined agent registry
   agents/language-agents.mjs Translation, voice, pronunciation, writing, document, culture agents
   agents/tool-workflows.mjs Coordinated language tools and translation-to-learning
@@ -157,7 +160,7 @@ server/
   ai/translation.mjs       Optional Azure Translator adapter
   ai/ocr.mjs               Real asynchronous OCR adapter
   tools/                  Upload validation, document parsing, safe public web text
-  learning/                Spaced repetition engine
+  learning/                Spaced repetition, recorded analytics, atomic learning writes
 public/                    Responsive interface, microphone capture, static preview
 tests/                     Workflow, provider, speech, security and persistence checks
 ```
@@ -173,8 +176,8 @@ Tests use explicitly named test providers, text fixtures, synthetic audio, and m
 
 ## Deployment and operating limits
 
-This implementation is a single Node server with SQLite, suitable for local use and a single server deployment. Node 24's built-in SQLite API emits an experimental warning. Store the `data/` directory on persistent storage and back it up; WAL sidecar files belong to the same database. Run one process per database file. On restart, interrupted agent runs are marked failed. Graceful shutdown gives requests five seconds before exiting.
+SQLite is the local default. Back up the database and its WAL sidecars and run one app process per file. For Supabase, apply the migrations to the intended database and configure the server-only `SUPABASE_DB_URL`. See the [connection and verification steps](docs/ecosystem-upgrade.md#supabase-setup).
 
 For internet deployment, use an HTTPS reverse proxy, set `APP_ORIGIN` to the public origin, set `COOKIE_SECURE=true`, and set `HOST=0.0.0.0` on a protected backend network. Do not expose the raw development server directly. Authentication uses salted scrypt hashes and HttpOnly, SameSite cookies; session tokens are hashed in the database. Writes validate browser origin, all SQL values are bound, AI content is rendered as text, and credentials stay server-side.
 
-Sessions expire after 30 days. Email verification, password recovery, account deletion, distributed rate limiting, durable background jobs, streaming responses, and a multi-instance database adapter are not implemented. Network calls are cancellable and have bounded timeouts; an active workflow per learner/language prevents conflicting updates. A disconnected request cancels learning execution, although a provider may still bill a request already received. Provider retention rules apply to submitted learner context and audio. To scale across processes, replace the SQLite repository and in-memory rate limiter with shared services and use a durable job queue. Preserve the transaction and ownership guarantees.
+Sessions expire after 30 days. Rate limits are per app process. A single active workflow per learner and language protects learning writes. Requests use bounded timeouts and propagate cancellation to providers. A provider may bill a request it has received and apply its own retention rules to submitted context and audio. Email verification, password recovery, account deletion, and durable background jobs are future work.

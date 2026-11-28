@@ -1,6 +1,7 @@
 import { agents, validateAgentSemantics } from './definitions.mjs';
 import { AppError, publicError } from '../errors.mjs';
 import { languages } from '../config.mjs';
+import { toolCatalog } from '../../public/catalog.js';
 import { scheduleReview } from '../learning/spaced-repetition.mjs';
 import { publicActivity } from '../database.mjs';
 import { executeLanguageTool, prepareToolContext } from './tool-workflows.mjs';
@@ -24,19 +25,22 @@ export class AgentOrchestrator {
   }
 
   async execute(userId, workflow, request, requestSignal) {
-    if (!workflows[workflow]) throw new AppError(400, 'UNKNOWN_WORKFLOW', 'This learning workflow is not supported.');
+    if (!Object.hasOwn(workflows, workflow)) throw new AppError(400, 'UNKNOWN_WORKFLOW', 'This learning workflow is not supported.');
     if (!this.ai.status().configured && !(workflow === 'tool' && request.tool === 'stt')) throw new AppError(503, 'AI_NOT_CONFIGURED', this.ai.status().reason);
-    const activeProfile = this.repo.profile(userId);
+    const activeProfile = await this.repo.profile(userId);
     const language = workflow === 'tool' ? request.targetLanguage : activeProfile.language;
     if (!Object.hasOwn(languages, language)) throw new AppError(422, 'LANGUAGE_UNSUPPORTED', 'Choose a supported language profile or tool language.');
-    const profile = this.repo.profile(userId, language);
-    const session = workflow === 'tool' ? prepareToolContext(this.repo, userId, request) : null;
+    const profile = await this.repo.profile(userId, language);
+    const session = workflow === 'tool' ? await prepareToolContext(this.repo, userId, request) : null;
+    if (workflow === 'tool' && toolCatalog.find(item => item.id === request.tool)?.needs.includes('translation') && !this.services.translation.status().configured) {
+      throw new AppError(503, 'TRANSLATION_NOT_CONFIGURED', this.services.translation.status().reason);
+    }
     if (workflow === 'tool' && request.audio && !this.speech.status().configured) throw new AppError(503, 'SPEECH_NOT_CONFIGURED', this.speech.status().reason);
     if (workflow === 'tool' && request.format?.needsOCR && !this.services.ocr.status().configured) throw new AppError(503, 'OCR_NOT_CONFIGURED', this.services.ocr.status().reason);
     // Resolve all owned resources before making a billable AI request.
     let activity, review, input = { ...request }, kind, score, durationSeconds = request.durationSeconds || 0;
     if (['assessActivity', 'speaking'].includes(workflow)) {
-      activity = this.repo.activity(userId, language, request.activityId);
+      activity = await this.repo.activity(userId, language, request.activityId);
       if (activity.completedAt) throw new AppError(409, 'ALREADY_COMPLETED', 'This activity has already been completed. Generate a new one to practice again.');
       if (workflow === 'speaking' && activity.kind !== 'speaking') throw new AppError(400, 'WRONG_ACTIVITY', 'Generate a speaking exercise before submitting a recording.');
       if (workflow === 'assessActivity' && ['speaking', 'conversation', 'vocabulary'].includes(activity.kind)) {
@@ -61,7 +65,7 @@ export class AgentOrchestrator {
       }
     }
     if (workflow === 'review') {
-      const word = this.repo.word(userId, language, request.wordId);
+      const word = await this.repo.word(userId, language, request.wordId);
       if (Date.parse(word.due_at) > Date.now()) throw new AppError(409, 'REVIEW_NOT_DUE', 'This word is already scheduled for a future review.');
       review = scheduleReview(word, request.rating);
       input = { word: { term: word.term, translation: word.translation, example: word.example, repetitions: word.repetitions },
@@ -72,24 +76,24 @@ export class AgentOrchestrator {
     if (workflow === 'conversation') kind = 'conversation';
     if (workflow === 'speaking' && !this.speech.status().configured) throw new AppError(503, 'SPEECH_NOT_CONFIGURED', this.speech.status().reason);
 
-    const runId = this.repo.startRun(userId, language, workflow === 'tool' ? `tool:${request.tool}` : workflow);
+    const runId = await this.repo.startRun(userId, language, workflow === 'tool' ? `tool:${request.tool}` : workflow);
     const abort = new AbortController();
     const signal = AbortSignal.any([abort.signal, AbortSignal.timeout(workflow === 'tool' ? 600000 : 240000), ...(requestSignal ? [requestSignal] : [])]);
     const outputs = {};
     let firstFailure;
     const invoke = async (id, task, dependencies = {}) => {
       signal.throwIfAborted();
-      const stepId = this.repo.startStep(runId, id);
+      const stepId = await this.repo.startStep(runId, id, userId);
       try {
         const definition = agents[id];
-        const output = await this.ai.generate({ ...definition, context: this.repo.context(userId, language, id), task, dependencies, signal });
+        const output = await this.ai.generate({ ...definition, context: await this.repo.context(userId, language, id), task, dependencies, signal });
         try { validateAgentSemantics(id, output, task); }
         catch { throw new AppError(502, 'INVALID_AI_OUTPUT', 'The AI returned an inconsistent learning activity. Please try again.'); }
         outputs[id] = output;
-        this.repo.finishStep(stepId, output);
+        await this.repo.finishStep(stepId, output, null, userId);
         return output;
       } catch (error) {
-        this.repo.finishStep(stepId, null, publicError(error).code);
+        await this.repo.finishStep(stepId, null, publicError(error).code, userId);
         firstFailure ||= error;
         abort.abort();
         throw error;
@@ -102,9 +106,9 @@ export class AgentOrchestrator {
     };
     const serviceStep = async (name, action) => {
       signal.throwIfAborted();
-      const id = this.repo.startStep(runId, name);
-      try { const result = await action(); this.repo.finishStep(id, result); return result; }
-      catch (error) { this.repo.finishStep(id, null, publicError(error).code); throw error; }
+      const id = await this.repo.startStep(runId, name, userId);
+      try { const result = await action(); await this.repo.finishStep(id, result, null, userId); return result; }
+      catch (error) { await this.repo.finishStep(id, null, publicError(error).code, userId); throw error; }
     };
     const updatePlanAndProgress = async () => {
       await invoke('learningPath', { instruction: 'Update the learning plan using this new performance.', currentActivity: input }, { ...outputs });
@@ -145,10 +149,10 @@ export class AgentOrchestrator {
         await invoke('vocabulary', { learnerResponse: request.text, objectiveResults: input.objectiveResults }, { grammar: outputs.grammar, assessment: outputs.assessment });
         await updatePlanAndProgress();
       } else if (workflow === 'speaking') {
-        const stepId = this.repo.startStep(runId, 'speechService');
+        const stepId = await this.repo.startStep(runId, 'speechService', userId);
         try {
           const evidence = await this.speech.analyze({ audio: request.audio, locale: profile.accent || languages[language], referenceText: activity.content.referenceText, signal });
-          this.repo.finishStep(stepId, evidence);
+          await this.repo.finishStep(stepId, evidence, null, userId);
           input = { activity: activity.content, learnerText: evidence.transcript, speechEvidence: evidence };
           durationSeconds = Math.round(evidence.durationSeconds);
           score = evidence.pronunciation?.pronunciation;
@@ -159,7 +163,7 @@ export class AgentOrchestrator {
           );
         } catch (error) {
           // The service step has already completed if a subsequent agent failed.
-          if (!input.speechEvidence) this.repo.finishStep(stepId, null, publicError(error).code);
+          if (!input.speechEvidence) await this.repo.finishStep(stepId, null, publicError(error).code, userId);
           throw error;
         }
         await group(
@@ -178,8 +182,8 @@ export class AgentOrchestrator {
         await invoke('progress', { instruction: 'Use the actual history and plan to explain progress and recommend the next activity.' }, { learningPath: outputs.learningPath });
       }
       signal.throwIfAborted();
-      const savedActivity = this.repo.saveLearning({ userId, language, outputs, kind, input, score: workflow === 'review' ? null : score,
-        durationSeconds, activityId: activity?.id, activity: toolExecution?.activity || (workflow === 'createActivity' ? outputs.content : undefined), review, runId,
+      const { savedActivity, toolRecordId } = await this.repo.saveLearning({ userId, language, outputs, kind, input, score: workflow === 'review' ? null : score,
+        durationSeconds, activityId: activity?.id, activity: toolExecution?.activity || (workflow === 'createActivity' ? { ...outputs.content, ...(request.skill ? { skill: request.skill } : {}) } : undefined), review, runId,
         toolRecord:toolExecution ? { tool:request.tool, input:toolExecution.input, result:toolExecution.result } : undefined,
         enrollProfile:toolExecution?.enrollProfile, communication:toolExecution?.communication });
       // Agent memory and answer keys remain server-side. All results are traceable to this run.
@@ -189,7 +193,7 @@ export class AgentOrchestrator {
         return [id, data];
       }));
       return { runId, language, outputs: publicOutputs, activity: publicActivity(savedActivity),
-        ...(toolExecution ? { toolResult:toolExecution.result } : {}),
+        ...(toolExecution ? { toolResult:toolExecution.result, toolRecordId } : {}),
         ...(input.objectiveResults ? { objectiveResults: input.objectiveResults, score } : {}),
         ...(input.speechEvidence ? { speechEvidence: input.speechEvidence } : {}),
         ...(review ? { nextReviewAt: review.dueAt } : {}) };
@@ -197,7 +201,7 @@ export class AgentOrchestrator {
       abort.abort();
       const visible = signal.aborted && !(error instanceof AppError)
         ? new AppError(504, 'WORKFLOW_INTERRUPTED', 'The agent workflow was interrupted. Your learning progress has not been changed.') : error;
-      this.repo.finishRun(runId, publicError(visible).code);
+      await this.repo.finishRun(runId, publicError(visible).code, userId);
       throw visible;
     }
   }

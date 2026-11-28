@@ -1,16 +1,16 @@
 import { randomUUID } from 'node:crypto';
 import { AppError } from '../errors.mjs';
-import { languageMap } from '../../public/languages.js';
+import { languageMap, languageCatalog } from '../../public/languages.js';
 import { toolCatalog } from '../../public/catalog.js';
 import { extractLocalDocument, splitDocument, htmlToText } from '../tools/documents.mjs';
 import { fetchPublicText } from '../tools/web-text.mjs';
 
-export function prepareToolContext(repo, userId, request) {
+export async function prepareToolContext(repo, userId, request) {
   if (!toolCatalog.some(tool => tool.id === request.tool)) throw new AppError(400, 'UNKNOWN_TOOL', 'This language tool is not supported.');
   if (request.tool !== 'live-conversation') return null;
   if (!request.conversationId) return { id:randomUUID(), languageA:request.speaker === 'B' ? request.targetLanguage : request.sourceLanguage,
     languageB:request.speaker === 'B' ? request.sourceLanguage : request.targetLanguage, turns:[] };
-  const session = repo.communication(userId, request.conversationId);
+  const session = await repo.communication(userId, request.conversationId);
   const source = request.speaker === 'B' ? session.languageB : session.languageA;
   const target = request.speaker === 'B' ? session.languageA : session.languageB;
   if (request.sourceLanguage !== source || request.targetLanguage !== target) throw new AppError(400, 'CONVERSATION_LANGUAGE_MISMATCH', 'Use the languages selected for this conversation, or start a new conversation.');
@@ -71,30 +71,37 @@ export async function executeLanguageTool({ request, profile, invoke, group, ser
     result = { kind:'dictionary', text, explanation:outputs.translation.explanation, definitions:outputs.translation.definitions,
       synonyms:outputs.translation.synonyms, antonyms:outputs.translation.antonyms, notes:outputs.translation.notes, sourceLanguage:targetLanguage, targetLanguage };
   } else {
+    const useRegister = request.tone === 'formal' || request.tone === 'informal';
+    const translatePart = part => useRegister ? Promise.resolve(null) : externalTranslation('translate', { text: part, sourceLanguage, targetLanguage });
+    const detectedName = (external, fallback) => external?.detectedCode
+      ? languageCatalog.find(item => [item.translationCode, item.code].includes(external.detectedCode))?.name || 'Unknown' : fallback;
     if (['documents','web-translate'].includes(tool)) {
-      const parts = splitDocument(text); const translated = []; const glossary = []; const summaries = []; const warnings = [];
+      const parts = splitDocument(text); const translated = []; const glossary = []; const summaries = []; const warnings = []; const detected = [];
       for (const [index, part] of parts.entries()) {
-        const external = await externalTranslation('translate', { text:part, sourceLanguage, targetLanguage });
+        const external = await translatePart(part);
         const output = await invoke('document', { ...task, text:part, section:index + 1, sections:parts.length }, { glossary:glossary.slice(-20), ...(external ? { actualTranslation:external } : {}) });
         if (external && output.translatedText !== external.translatedText) throw new AppError(502, 'INCONSISTENT_TRANSLATION', 'The document agent changed the supplied translation evidence. Please retry.');
-        translated.push(output.translatedText); summaries.push(output.summary); glossary.push(...output.glossary); warnings.push(...output.warnings);
+        translated.push(output.translatedText); summaries.push(output.summary); glossary.push(...output.glossary); warnings.push(...output.warnings); detected.push(detectedName(external, 'Unknown'));
       }
       result = { kind:'document', text:translated.join('\n'), explanation:summaries.join('\n'), glossary:glossary.slice(0,40), notes:[...new Set(warnings)].slice(0,10),
-        filename:request.filename || 'web-page.txt', sections:parts.length, sourceLanguage, targetLanguage };
+        filename:request.filename || 'web-page.txt', sections:parts.length, sourceLanguage, targetLanguage,
+        detectedLanguage: sourceLanguage === 'Auto' && detected.every(language => language === detected[0]) ? detected[0] : undefined };
       if (result.text.length > 100000) throw new AppError(413, 'TRANSLATION_TOO_LONG', 'The translation is too large to save in one request.');
     } else {
       const parts = splitDocument(text,2500);const translated = [];const explanations = [];const notes = [];const detected = [];
       for (const [index,part] of parts.entries()) {
-        const external = await externalTranslation('translate',{text:part,sourceLanguage,targetLanguage});
+        const external = await translatePart(part);
         const previous = outputs.translation;
         const output = await invoke('translation',{...task,text:part,section:index + 1,sections:parts.length},
           {...(external ? {actualTranslation:external} : {}),...(previous ? {previousSection:previous.translatedText} : {})});
         if (external && output.translatedText !== external.translatedText) throw new AppError(502,'INCONSISTENT_TRANSLATION','The agent changed the supplied translation evidence. Please retry.');
-        translated.push(output.translatedText);explanations.push(output.explanation);notes.push(...output.notes);detected.push(output.detectedLanguage);
+        translated.push(output.translatedText);explanations.push(output.explanation);notes.push(...output.notes);detected.push(detectedName(external, output.detectedLanguage));
       }
       result = {kind:'translation',text:translated.join('\n'),explanation:explanations.join('\n').slice(0,8000),
         detectedLanguage:detected.every(language => language === detected[0]) ? detected[0] : 'Unknown',notes:[...new Set(notes)].slice(0,10),sourceLanguage,targetLanguage};
     }
+    result.tone = request.tone || 'natural';
+    result.translationProvider = useRegister ? 'AI register translation' : services.translation.status().provider === 'azure' ? 'Azure Translator' : 'AI translation';
     await invoke('culture', { ...task, text:text.slice(0,6000), translatedText:result.text.slice(0,6000) });
     if (['voice-translate','live-conversation'].includes(tool)) await invoke('voice', { ...task, actualTranscript:text, translatedText:result.text,
       previousTurns:session?.turns || [], speechEvidence }, { translation:outputs.translation, culture:outputs.culture });
@@ -131,6 +138,6 @@ export async function executeLanguageTool({ request, profile, invoke, group, ser
     communication = { ...session, turn };
     result.conversationId = session.id; result.turns = [...session.turns,turn].slice(-20);
   }
-  return { result, input:{ text, sourceLanguage, targetLanguage, filename:request.filename, sourceUrl:extraction?.sourceUrl, learn },
+  return { result, input:{ text, sourceLanguage, targetLanguage, tone: request.tone, filename:request.filename, sourceUrl:extraction?.sourceUrl, learn },
     activity:learn ? outputs.content : undefined, enrollProfile:learn ? profile : undefined, communication };
 }

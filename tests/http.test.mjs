@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
+import { randomUUID } from 'node:crypto';
 import { createApplication } from '../server/app.mjs';
 import { AIService } from '../server/ai/providers.mjs';
 import { setup, profile, wav } from './fixtures.mjs';
@@ -145,4 +146,96 @@ test('OCR-dependent requests require configuration and native TTS is not faked o
   assert.equal(pdf.status,503);assert.equal(pdf.body.error.code,'OCR_NOT_CONFIGURED');
   assert.equal((await env.request('/api/tools/tts',{text:'hello'},cookie)).status,400);
   assert.equal(env.provider.calls.length,0);
+});
+
+test('LinguaGuide saves page-aware turns, asks for a skill, and isolates conversation history', async t => {
+  const env = await serve(t, true);
+  const owner = (await env.register()).cookie;
+  const other = (await env.register('other@example.com')).cookie;
+  const id = randomUUID();
+  const call = (body, cookie = owner) => env.request('/api/guide/reply', { id, page: 'vocabulary', requestId: randomUUID(), ...body }, cookie);
+  assert.equal((await env.request('/api/guide/conversations')).status, 401);
+  const guidance = await call({ revision: 0, message: 'How do I use this page?' });
+  assert.equal(guidance.status, 200);
+  assert.match(guidance.body.messages.at(-1).content, /flashcard/);
+  const prompt = { revision: 1, message: 'I want to improve my English.', requestId: randomUUID() };
+  const choice = await call(prompt);
+  assert.deepEqual(choice.body.messages.at(-1).metadata.suggestions, ['Speaking', 'Grammar', 'Vocabulary', 'Writing', 'Listening']);
+  assert.equal((await call(prompt)).body.messages.length, 4);
+  const speaking = await call({ revision: 2, message: 'Speaking' });
+  assert.equal(speaking.body.messages.at(-1).metadata.action.route, 'speaking');
+  assert.ok(speaking.body.messages.every(item => Number.isFinite(Date.parse(item.createdAt))));
+  const regenerate = await call({ revision: 3, regenerate: speaking.body.messages.at(-1).id, page: 'speaking' });
+  assert.equal(regenerate.status, 200);
+  assert.equal(regenerate.body.messages.length, 6);
+  assert.equal(regenerate.body.conversation.revision, 4);
+  assert.equal((await env.request(`/api/guide/messages?id=${id}`, undefined, other)).status, 404);
+  assert.equal((await call({ revision: 4, message: 'Find my saved words' }, other)).status, 404);
+  assert.deepEqual((await env.request('/api/guide/conversations?q=English', undefined, other)).body.conversations, []);
+  assert.equal((await env.request('/api/guide/conversations?q=English', undefined, owner)).body.conversations[0].id, id);
+  assert.equal((await env.request('/api/guide/rename', { id, title: 'New name' }, other)).status, 404);
+  assert.equal((await env.request('/api/guide/rename', { id, title: 'New name' }, owner)).body.conversation.title, 'New name');
+  assert.equal((await env.request(`/api/guide/messages?id=${id}`, undefined, owner)).body.messages.length, 6);
+  assert.equal((await env.request('/api/guide/delete', { id }, other)).status, 404);
+  assert.equal((await env.request('/api/guide/delete', { id }, owner)).status, 200);
+  assert.equal((await env.request(`/api/guide/messages?id=${id}`, undefined, owner)).status, 404);
+});
+
+test('dashboard uses measured scores and completions, and translation favourites and notifications are private', async t => {
+  const env = await serve(t);
+  const account = (await env.register()).cookie;
+  const other = (await env.register('other@example.com')).cookie;
+  let dashboard = (await env.request('/api/dashboard', undefined, account)).body;
+  assert.equal(dashboard.analytics.lessons, 0);
+  assert.equal(dashboard.analytics.skills.every(skill => skill.score === null), true);
+  const generate = (kind, skill) => env.request('/api/workflows/createActivity', { kind, skill }, account);
+  const assess = (activity, answers) => env.request('/api/workflows/assessActivity', { activityId: activity.id, answers, durationSeconds: 180 }, account);
+  const lesson = (await generate('lesson')).body.activity;
+  assert.equal((await assess(lesson, [0, 0, 0])).status, 200);
+  for (let i = 0; i < 2; i++) {
+    const grammar = (await generate('quiz', 'grammar')).body.activity;
+    assert.equal((await assess(grammar, [0, 1, 1])).status, 200);
+  }
+  dashboard = (await env.request('/api/dashboard', undefined, account)).body;
+  assert.equal(dashboard.analytics.lessons, 1);
+  assert.equal(dashboard.analytics.minutes, 9);
+  assert.equal(dashboard.analytics.skills.find(skill => skill.id === 'grammar').score, 33);
+  assert.equal(dashboard.analytics.weakArea, 'grammar');
+  assert.equal(dashboard.analytics.recommendation.kind, 'grammar');
+  assert.equal(dashboard.notifications.unread, 1);
+  const notice = dashboard.notifications.notifications[0].id;
+  assert.equal((await env.request('/api/notifications/read', { id: notice }, other)).status, 404);
+  assert.equal((await env.request('/api/notifications/read', { id: notice }, account)).status, 200);
+  assert.equal((await env.request('/api/notifications', undefined, account)).body.unread, 0);
+  const translation = await env.request('/api/tools/translate', { text: 'Please translate the rehearsal notes', sourceLanguage: 'English',
+    targetLanguage: 'Spanish', tone: 'formal' }, account);
+  assert.equal(translation.status, 200);
+  assert.equal(translation.body.toolResult.tone, 'formal');
+  const id = translation.body.toolRecordId;
+  assert.equal((await env.request('/api/translations/favourite', { id, favourite: true }, other)).status, 404);
+  assert.equal((await env.request('/api/translations/favourite', { id, favourite: true }, account)).status, 200);
+  assert.equal((await env.request('/api/translations?q=rehearsal&favourites=true', undefined, account)).body.translations[0].id, id);
+  assert.deepEqual((await env.request('/api/translations?favourites=true', undefined, other)).body.translations, []);
+});
+
+test('LinguaGuide validates model destinations and passes only the current learner context', async t => {
+  const env = await serve(t);
+  const { cookie } = await env.register();
+  const calls = [];
+  env.ai.provider = {
+    async complete({ prompt }) {
+      const input = JSON.parse(prompt.split('\nYour previous response')[0]);
+      calls.push(input);
+      return { content: 'Would a short workplace exercise help?', destination: calls.length === 1 ? 'invented-page' : 'practice', suggestions: ['A short exercise'] };
+    },
+  };
+  const id = randomUUID();
+  const data = await env.request('/api/guide/reply', { id, revision: 0, requestId: randomUUID(), page: 'translate',
+    tool: 'voice-translate', message: 'Could you suggest a useful way to get ready for my interview?' }, cookie);
+  assert.equal(data.status, 200);
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].learnerContext.page.id, 'voice-translate');
+  assert.equal(calls[1].learnerContext.profile.language, profile.language);
+  assert.deepEqual(calls[1].learnerContext.history, []);
+  assert.equal(data.body.messages.at(-1).metadata.action.route, 'practice');
 });

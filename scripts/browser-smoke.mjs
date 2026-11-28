@@ -3,6 +3,7 @@
 import { mkdir, writeFile } from 'node:fs/promises';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
+import { join } from 'node:path';
 import { Repository } from '../server/database.mjs';
 import { AIService } from '../server/ai/providers.mjs';
 import { SpeechService } from '../server/ai/speech.mjs';
@@ -12,6 +13,7 @@ import { TestProvider } from '../tests/fixtures.mjs';
 
 const debugging = process.env.BROWSER_DEBUG_URL || 'http://127.0.0.1:9223';
 const appUrl = process.env.BROWSER_APP_URL || 'http://localhost:3000';
+const artifacts = process.env.BROWSER_ARTIFACT_DIR || 'artifacts';
 const tabs = await (await fetch(`${debugging}/json/list`)).json();
 const tab = tabs.find(item => item.type === 'page');
 if (!tab) throw new Error('No browser page is available.');
@@ -48,9 +50,15 @@ try {
   await call('Emulation.setDeviceMetricsOverride', { width: 1440, height: 1100, deviceScaleFactor: 1, mobile: false });
   await call('Page.navigate', { url: appUrl });
   await waitFor("document.querySelector('.hero') && document.querySelector('.preview-notice')");
-  await mkdir('artifacts', { recursive: true });
-  await writeFile('artifacts/desktop.png', Buffer.from((await call('Page.captureScreenshot', { format: 'png' })).data, 'base64'));
+  await mkdir(artifacts, { recursive: true });
+  await writeFile(join(artifacts, 'desktop.png'), Buffer.from((await call('Page.captureScreenshot', { format: 'png' })).data, 'base64'));
   assert.equal(await evaluate('document.documentElement.scrollWidth <= innerWidth'), true);
+  const launcher = "(() => { const node = document.querySelector('#guide-launcher'); const rect = node.getBoundingClientRect(); return [getComputedStyle(node).position, Math.round(document.documentElement.clientWidth - rect.right), Math.round(innerHeight - rect.bottom)]; })()";
+  assert.deepEqual(await evaluate(launcher), ['fixed', 24, 24]);
+  await evaluate("document.querySelector('#guide-launcher').click()");
+  await waitFor("!document.querySelector('#guide-panel').hidden");
+  await evaluate("document.querySelector('[data-guide=close]').click()");
+  assert.equal(await evaluate("document.querySelector('#guide-panel').hidden"), true);
   for (const route of ['conversation','practice','translate','speaking','grammar','vocabulary','writing','listening','dictionary','documents','progress','profile','tools','path','agents']) {
     await evaluate(`location.hash = '${route}'`);
     await waitFor(`document.querySelector('.content')?.dataset.page === '${route}'`);
@@ -59,7 +67,7 @@ try {
   await evaluate("location.hash = 'tools'");await waitFor("document.querySelectorAll('.tool-card').length === 17");
   await evaluate("document.querySelector('[data-action=toggle-theme]').click()");
   assert.equal(await evaluate("document.documentElement.dataset.theme"),'dark');
-  await writeFile('artifacts/tools-dark.png',Buffer.from((await call('Page.captureScreenshot',{format:'png'})).data,'base64'));
+  await writeFile(join(artifacts, 'tools-dark.png'),Buffer.from((await call('Page.captureScreenshot',{format:'png'})).data,'base64'));
   await evaluate("document.querySelector('[data-action=toggle-theme]').click()");
   await evaluate("document.querySelector('[data-action=auth]').click()");
   await waitFor("document.querySelector('#modal').open && document.querySelector('#auth-form')");
@@ -69,7 +77,7 @@ try {
   await evaluate("location.hash = 'dashboard'"); await waitFor("Boolean(document.querySelector('.hero'))");
   await call('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
   await new Promise(resolve => setTimeout(resolve, 300));
-  await writeFile('artifacts/mobile.png', Buffer.from((await call('Page.captureScreenshot', { format: 'png' })).data, 'base64'));
+  await writeFile(join(artifacts, 'mobile.png'), Buffer.from((await call('Page.captureScreenshot', { format: 'png' })).data, 'base64'));
   assert.equal(await evaluate('document.documentElement.scrollWidth <= innerWidth'), true);
   for (const route of ['translate','speaking','writing','documents','dictionary','tools','profile']) {
     await evaluate(`location.hash = '${route}'`);await waitFor(`document.querySelector('.content')?.dataset.page === '${route}'`);
@@ -143,6 +151,34 @@ try {
     await evaluate("document.querySelector('#language-tool-form').requestSubmit()");
     await waitFor("document.querySelector('.translated-text')?.textContent.includes('Translated document section.') && !document.querySelector('.busy-banner')");
     assert.equal(await evaluate("fetch('/api/dashboard').then(r=>r.json()).then(data=>data.toolHistory[0].result.extractedText)"),'Real document bytes.');
+    await evaluate("document.querySelector('[data-action=translation-history]').click()");
+    await waitFor("document.querySelector('.history-list')?.textContent.includes('Translated document section.')");
+    await evaluate("document.querySelector('.history-list [data-action=favourite-translation]').click()");
+    await waitFor("document.querySelector('.history-list')?.textContent.includes('Remove favourite')");
+    await evaluate("document.querySelector('[data-action=close-modal]').click(); document.querySelector('[data-route=progress]').click()");
+    await waitFor("document.querySelector('.evidence-grid') && document.querySelector('.streak-calendar .active')");
+    assert.deepEqual(await evaluate(launcher), ['fixed', 24, 24]);
+    await evaluate("document.querySelector('#guide-launcher').click()");
+    await waitFor("document.querySelector('#guide-message') && !document.querySelector('.guide-loading')");
+    await evaluate(`(() => { const field = document.querySelector('#guide-message'); field.value = 'How do I use this page?'; field.dispatchEvent(new Event('input', { bubbles: true })); field.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })); })()`);
+    await waitFor("document.querySelector('.guide-assistant')?.textContent.includes('streaks')");
+    assert.deepEqual(await evaluate("[...document.querySelectorAll('.guide-message-meta strong')].map(item => item.textContent)"), ['You','LinguaGuide']);
+    assert.equal(await evaluate("document.querySelectorAll('.guide-message time[datetime]').length"), 2);
+    assert.equal(await evaluate("document.querySelector('.guide-user .guide-bubble').getBoundingClientRect().right > document.querySelector('.guide-assistant .guide-bubble').getBoundingClientRect().right || getComputedStyle(document.querySelector('.guide-user')).justifyContent === 'flex-end'"), true);
+    assert.equal(await evaluate("document.querySelector('#guide-panel').getBoundingClientRect().left >= 0"), true);
+    await evaluate("window.guideBeforeReload = true");
+    await call('Page.reload');
+    await waitFor("!window.guideBeforeReload && document.querySelector('.evidence-grid') && document.querySelector('#guide-launcher')");
+    await evaluate("document.querySelector('#guide-launcher').click()");
+    await waitFor("document.querySelector('.guide-assistant')?.textContent.includes('streaks')");
+    await evaluate("document.querySelector('[data-guide=close]').click(); document.querySelector('[data-action=search]').click()");
+    await evaluate("document.querySelector('#universal-search').value = 'Find my saved vocabulary'; document.querySelector('#command-form').requestSubmit()");
+    await waitFor("document.querySelector('[data-guide=navigate][data-route=vocabulary]')");
+    await evaluate("document.querySelector('[data-guide=navigate][data-route=vocabulary]').click()");
+    await waitFor("document.querySelector('.content')?.dataset.page === 'vocabulary' && document.querySelector('#guide-panel').hidden");
+    await evaluate("document.querySelector('[data-route=conversation]').click()");
+    await evaluate("document.querySelector('#chat-form textarea').value='Yo tener café'; document.querySelector('#chat-form').requestSubmit()");
+    await waitFor("document.querySelector('.tutor-sections')?.textContent.includes('Practice question') && !document.querySelector('.busy-banner')");
     await evaluate("document.querySelector('.topbar [data-action=settings]').click(); document.querySelector('[data-action=logout]').click()");
     await waitFor("Boolean(document.querySelector('.preview-notice'))");
     await evaluate("document.querySelector('[data-route=translate]').click()");
@@ -152,6 +188,6 @@ try {
     assert.equal(await evaluate('document.documentElement.scrollWidth <= innerWidth'), true);
   } finally { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); repository.close(); }
   assert.deepEqual(errors, []);
-  console.log('Browser smoke passed: 16 routes, 17 tools, layouts, themes, search, profiles, configuration gating, translation-to-quiz, writing and cultural learning feedback, file upload, and logout privacy. AI outputs use an isolated test provider.');
-  console.log('Screenshots: artifacts/desktop.png and artifacts/mobile.png');
+  console.log('Browser smoke passed: 16 routes, 17 tools, layouts, themes, search, profiles, configuration gating, translation-to-quiz, writing and cultural learning feedback, file upload, and logout privacy. LinguaGuide, structured Tutor replies, translation history, and learning evidence. AI outputs use an isolated test provider.');
+  console.log('Screenshots written to', artifacts);
 } finally { socket.close(); }
