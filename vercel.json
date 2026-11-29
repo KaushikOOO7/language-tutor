@@ -1,5 +1,9 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
+  "framework": "node",
+  "functions": {
+    "server.ts": { "includeFiles": "server/certs/*.crt" }
+  },
   "headers": [
     {
       "source": "/ocr-assets/:version/worker.min.js",
