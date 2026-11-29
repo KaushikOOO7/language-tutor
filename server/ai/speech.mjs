@@ -50,7 +50,7 @@ export class SpeechService {
         body.append('model', this.settings.model); body.append('language', locale.split('-')[0]);
         response = await this.fetch(`${this.settings.baseUrl}/audio/transcriptions`, { method: 'POST', signal: combined, headers: { Authorization: `Bearer ${this.settings.apiKey}` }, body });
       }
-      if (!response.ok) throw new AppError(502, 'SPEECH_PROVIDER_ERROR', 'The speech provider rejected the recording. Check its credentials, region, and supported language.');
+      if (!response.ok) throw new AppError(response.status === 400 ? 422 : response.status === 429 ? 429 : 502, 'SPEECH_PROVIDER_ERROR', response.status === 429 ? 'The speech provider rate limit was reached. Please wait a moment and try again.' : 'The speech provider rejected the recording. Check its credentials, region, and supported language.');
       const raw = await response.text();
       if (raw.length > 200000) throw new AppError(502, 'INVALID_SPEECH_OUTPUT', 'The speech provider response was too large.');
       const result = JSON.parse(raw);
@@ -94,7 +94,7 @@ export class SpeechService {
         body.append('model', this.settings.model); body.append('language', locale.split('-')[0]);
         response = await this.fetch(`${this.settings.baseUrl}/audio/transcriptions`, { method:'POST', signal:combined, headers:{ Authorization:`Bearer ${this.settings.apiKey}` }, body });
       }
-      if (!response.ok) throw new AppError(response.status === 400 ? 422 : 502, 'SPEECH_PROVIDER_ERROR', 'The speech provider rejected this recording or language. Check its supported languages and configuration.');
+      if (!response.ok) throw new AppError(response.status === 400 ? 422 : response.status === 429 ? 429 : 502, 'SPEECH_PROVIDER_ERROR', response.status === 429 ? 'The speech provider rate limit was reached. Please wait a moment and try again.' : 'The speech provider rejected this recording or language. Check its supported languages and configuration.');
       const raw = await response.text(); if (raw.length > 200000) throw new Error('Oversized speech response');
       const result = JSON.parse(raw);
       const transcript = this.settings.provider === 'azure' ? result.NBest?.[0]?.Display || result.DisplayText : result.text;

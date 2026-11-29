@@ -30,16 +30,20 @@ export async function requireUser(repo, request) {
   if (!userId) throw new AppError(401, 'AUTH_REQUIRED', 'Sign in to use your personal learning workspace.');
   return userId;
 }
-export async function createSession(repo, userId, response, secure) {
+export async function createSession(repo, userId, response, secure, request = null) {
+  const previous = request ? sessionToken(request) : null;
+  if (previous) await repo.removeSession(tokenHash(previous));
   const token = randomBytes(32).toString('hex');
   const maxAge = 30 * 86400;
   await repo.addSession(tokenHash(token), userId, new Date(Date.now() + maxAge * 1000).toISOString());
-  response.setHeader('Set-Cookie', `${cookieName}=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAge}${secure ? '; Secure' : ''}`);
+  const attrs = secure ? 'Path=/; HttpOnly; SameSite=None; Secure; Partitioned' : 'Path=/; HttpOnly; SameSite=Lax';
+  response.setHeader('Set-Cookie', `${cookieName}=${token}; ${attrs}; Max-Age=${maxAge}`);
 }
 export async function logout(repo, request, response, secure) {
   const token = sessionToken(request);
   if (token) await repo.removeSession(tokenHash(token));
-  response.setHeader('Set-Cookie', `${cookieName}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0${secure ? '; Secure' : ''}`);
+  const attrs = secure ? 'Path=/; HttpOnly; SameSite=None; Secure; Partitioned' : 'Path=/; HttpOnly; SameSite=Lax';
+  response.setHeader('Set-Cookie', `${cookieName}=; ${attrs}; Max-Age=0`);
 }
 
 export class RateLimiter {

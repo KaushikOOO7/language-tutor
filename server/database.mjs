@@ -143,6 +143,7 @@ export class Repository {
     this.guide = new SQLiteGuideStore(this);
   }
   close() { this.db.close(); }
+  ping() { this.db.prepare('SELECT 1').get(); }
   transaction(fn) {
     this.db.exec('BEGIN IMMEDIATE');
     try { const result = fn(); this.db.exec('COMMIT'); return result; }
@@ -333,8 +334,18 @@ export class Repository {
   }
   startRun(userId, language, workflow) {
     const id = randomUUID();
-    try { this.db.prepare('INSERT INTO agent_runs (id, user_id, language, workflow, status, started_at) VALUES (?, ?, ?, ?, ?, ?)').run(id, userId, language, workflow, 'running', now()); }
-    catch (error) {
+    const staleBefore = new Date(Date.now() - 15 * 60000).toISOString();
+    try {
+      this.transaction(() => {
+        this.db.prepare(`UPDATE run_steps SET status = 'failed', finished_at = ?, error_code = 'SERVER_RESTARTED'
+          WHERE status = 'running' AND run_id IN (SELECT id FROM agent_runs WHERE user_id = ? AND language = ? AND status = 'running' AND started_at < ?)`)
+          .run(now(), userId, language, staleBefore);
+        this.db.prepare(`UPDATE agent_runs SET status = 'failed', finished_at = ?, error_code = 'SERVER_RESTARTED'
+          WHERE user_id = ? AND language = ? AND status = 'running' AND started_at < ?`)
+          .run(now(), userId, language, staleBefore);
+        this.db.prepare('INSERT INTO agent_runs (id, user_id, language, workflow, status, started_at) VALUES (?, ?, ?, ?, ?, ?)').run(id, userId, language, workflow, 'running', now());
+      });
+    } catch (error) {
       if (String(error.message).includes('UNIQUE')) throw new AppError(409, 'WORKFLOW_BUSY', 'Another agent workflow is running. Please wait for it to finish.');
       throw error;
     }

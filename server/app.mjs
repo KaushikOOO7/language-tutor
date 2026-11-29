@@ -110,7 +110,7 @@ function redactResults(result) {
 export function createApplication({ config, repository: repo, ai, speech, orchestrator, translation = orchestrator.services.translation, ocr = orchestrator.services.ocr }) {
   const limiter = new RateLimiter();
   const allowedOrigins = new Set([config.origin]);
-  if (!config.secureCookie && ['127.0.0.1', 'localhost'].includes(config.host)) {
+  if (!config.secureCookie && ['127.0.0.1', 'localhost', '0.0.0.0'].includes(config.host)) {
     allowedOrigins.add(`http://127.0.0.1:${config.port}`); allowedOrigins.add(`http://localhost:${config.port}`);
   }
   const send = (response, status, body) => {
@@ -118,19 +118,34 @@ export function createApplication({ config, repository: repo, ai, speech, orches
     response.end(JSON.stringify(body));
   };
   const server = createServer(async (request, response) => {
+    const forwardedProto = request.headers['x-forwarded-proto']?.split(',')[0]?.trim().toLowerCase();
+    const isHttps = Boolean(config.secureCookie || forwardedProto === 'https');
+    const requestHost = (request.headers['x-forwarded-host'] || request.headers.host || '').split(',')[0].trim();
+    const requestOrigin = requestHost ? `${isHttps ? 'https' : 'http'}://${requestHost}` : null;
     response.setHeader('X-Content-Type-Options', 'nosniff');
     response.setHeader('Referrer-Policy', 'same-origin');
-    response.setHeader('X-Frame-Options', 'DENY');
     response.setHeader('Permissions-Policy', 'microphone=(self), camera=(self)');
-    response.setHeader('Content-Security-Policy', "default-src 'self'; script-src 'self'; worker-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self'; media-src 'self' blob:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'");
+    response.setHeader('Content-Security-Policy', "default-src 'self'; script-src 'self'; worker-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self'; media-src 'self' blob:; frame-ancestors 'self' https: http://localhost:* http://127.0.0.1:*; base-uri 'self'; form-action 'self'");
     try {
       const url = new URL(request.url, 'http://localhost');
       const path = url.pathname;
       const method = request.method;
       if (path.startsWith('/api/')) {
         if (!['GET', 'POST'].includes(method)) throw new AppError(405, 'METHOD_NOT_ALLOWED', 'This HTTP method is not supported.');
-        if (method === 'POST' && ((request.headers.origin && !allowedOrigins.has(request.headers.origin)) || request.headers['sec-fetch-site'] === 'cross-site')) {
+        const originAllowed = !request.headers.origin || allowedOrigins.has(request.headers.origin) || (requestOrigin && request.headers.origin === requestOrigin);
+        if (method === 'POST' && (!originAllowed || request.headers['sec-fetch-site'] === 'cross-site')) {
           throw new AppError(403, 'INVALID_ORIGIN', 'This request must come from the Language Tutor app.');
+        }
+        if (method === 'GET' && path === '/api/health') {
+          const persistence = config.supabase?.url ? 'supabase' : 'sqlite';
+          try {
+            await repo.ping();
+            send(response, 200, { ok: true, persistence, timestamp: new Date().toISOString() });
+          } catch (error) {
+            console.error('Database health check failed:', error?.code || error?.name || 'UnknownError');
+            send(response, 503, { ok: false, persistence, error: { code: 'DATABASE_UNAVAILABLE', message: 'Database health check failed.' } });
+          }
+          return;
         }
         if (method === 'GET' && path === '/api/status') {
           const capabilities = { ai:ai.status(), speech:speech.status(), translation:translation.status(), ocr:ocr.status() };
@@ -144,10 +159,12 @@ export function createApplication({ config, repository: repo, ai, speech, orches
           send(response, 200, { user: id ? await repo.user(id) : null, profile: id ? await repo.profile(id) : null, preferences:id ? await repo.preferences(id) : null }); return;
         }
         if (method === 'POST' && ['/api/auth/register', '/api/auth/login'].includes(path)) {
-          limiter.take(`auth:${request.socket.remoteAddress}`, 15, 15 * 60000);
+          const clientIp = (forwardedProto && request.headers['x-forwarded-for']?.split(',')[0]?.trim()) || request.socket.remoteAddress;
+          limiter.take(`auth:${clientIp}`, 15, 15 * 60000);
           const body = await readJSON(request);
           const email = textField(body.email, 'Email', 254).toLowerCase();
           if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) throw new AppError(400, 'INVALID_EMAIL', 'Enter a valid email address.');
+          limiter.take(`auth-email:${email}`, 15, 15 * 60000);
           if (typeof body.password !== 'string' || body.password.length < 10 || body.password.length > 128) throw new AppError(400, 'INVALID_PASSWORD', 'Use a password with 10 to 128 characters.');
           let user;
           if (path.endsWith('/register')) {
@@ -164,11 +181,11 @@ export function createApplication({ config, repository: repo, ai, speech, orches
             if (!await verifyPassword(body.password, found)) throw new AppError(401, 'INVALID_CREDENTIALS', 'The email or password is incorrect.');
             user = await repo.user(found.id);
           }
-          await createSession(repo, user.id, response, config.secureCookie);
+          await createSession(repo, user.id, response, isHttps, request);
           send(response, 200, { user, profile: await repo.profile(user.id) }); return;
         }
         if (method === 'POST' && path === '/api/auth/logout') {
-          await logout(repo, request, response, config.secureCookie); send(response, 200, { ok: true }); return;
+          await logout(repo, request, response, isHttps); send(response, 200, { ok: true }); return;
         }
         const userId = await requireUser(repo, request);
         const profile = await repo.profile(userId);
@@ -264,8 +281,10 @@ export function createApplication({ config, repository: repo, ai, speech, orches
         throw new AppError(404, 'NOT_FOUND', 'This endpoint was not found.');
       }
       if (!['GET', 'HEAD'].includes(method)) throw new AppError(405, 'METHOD_NOT_ALLOWED', 'This HTTP method is not supported.');
-      const asset = path === '/' ? 'index.html' : decodeURIComponent(path).replace(/^\/+/, '');
-      const target = resolve(publicDir, asset);
+      let decodedPath;
+      try { decodedPath = path === '/' ? 'index.html' : decodeURIComponent(path).replace(/^\/+/, ''); }
+      catch { throw new AppError(400, 'INVALID_PATH', 'The requested path is invalid.'); }
+      const target = resolve(publicDir, decodedPath);
       const isOcrAsset = target.startsWith(ocrAssetDir + sep);
       const isPdfAsset = target.startsWith(pdfAssetDir + sep);
       const extension = extname(target);

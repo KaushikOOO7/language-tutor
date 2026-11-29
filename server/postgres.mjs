@@ -40,6 +40,7 @@ export class PostgresRepository {
     this.guide = new PostgresGuideStore(this);
   }
   close() { return this.pool.end(); }
+  async ping() { await this.pool.query('SELECT 1'); }
   async transaction(operation, userId) {
     const client = await this.pool.connect();
     let discard = false;
@@ -87,6 +88,7 @@ export class PostgresRepository {
     });
   }
   async addSession(hash, userId, expiresAt) {
+    await this.pool.query('DELETE FROM public.sessions WHERE expires_at < now()');
     await this.pool.query('INSERT INTO public.sessions (token_hash, user_id, expires_at) VALUES ($1,$2,$3)', [hash, userId, expiresAt]);
   }
   session(hash) { return first(this.pool, 'SELECT user_id FROM public.sessions WHERE token_hash = $1 AND expires_at > now()', [hash]); }
@@ -222,9 +224,9 @@ export class PostgresRepository {
         WHERE a.user_id = $1 AND a.language = $2 AND a.created_at >= (date_trunc('month', $3::timestamptz AT TIME ZONE 'UTC') - interval '1 month') AT TIME ZONE 'UTC'
           AND a.kind IN ('quiz','speaking','listening','writing')`, period);
       const { words, lessons, grammarChecks } = await first(db, `SELECT
-        (SELECT count(*) FROM vocabulary WHERE ${scoped} AND created_at >= date_trunc('month', $3::timestamptz AT TIME ZONE 'UTC') AT TIME ZONE 'UTC') AS words,
-        (SELECT count(*) FROM activities WHERE ${scoped} AND kind = 'lesson' AND completed_at IS NOT NULL) AS lessons,
-        (SELECT count(*) FROM tool_history WHERE ${scoped} AND tool = 'grammar-check') AS "grammarChecks"`, period);
+        (SELECT count(*)::int FROM vocabulary WHERE ${scoped} AND created_at >= date_trunc('month', $3::timestamptz AT TIME ZONE 'UTC') AT TIME ZONE 'UTC') AS words,
+        (SELECT count(*)::int FROM activities WHERE ${scoped} AND kind = 'lesson' AND completed_at IS NOT NULL) AS lessons,
+        (SELECT count(*)::int FROM tool_history WHERE ${scoped} AND tool = 'grammar-check') AS "grammarChecks"`, period);
       const upcoming = await first(db, `SELECT id, content FROM activities WHERE ${scoped} AND kind = 'lesson' AND completed_at IS NULL ORDER BY ${sort} LIMIT 1`, scope);
       return summarizeLearning({ activity, evidence, words, lessons, dueWords, grammarChecks, upcoming, profile, today });
     }, userId);
@@ -295,7 +297,7 @@ export class PostgresRepository {
     return this.withClient(async db => {
       const rows = await all(db, `SELECT * FROM agent_runs WHERE user_id = $1 AND ($2::text IS NULL OR language = $2::text)
         ORDER BY started_at DESC, id DESC LIMIT 20`, [userId, language || null]);
-      const steps = await all(db, 'SELECT * FROM run_steps WHERE run_id = ANY($1::uuid[]) ORDER BY started_at, id', [rows.map(row => row.id)]);
+      const steps = rows.length ? await all(db, 'SELECT * FROM run_steps WHERE run_id = ANY($1::uuid[]) ORDER BY started_at, id', [rows.map(row => row.id)]) : [];
       return rows.map(row => ({ id: row.id, language: row.language, workflow: row.workflow, status: row.status, startedAt: timestamp(row.started_at),
         finishedAt: timestamp(row.finished_at), errorCode: row.error_code,
         steps: steps.filter(step => step.run_id === row.id).map(step => ({ agent: step.agent, status: step.status,

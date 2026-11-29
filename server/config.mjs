@@ -24,7 +24,7 @@ function endpoint(value, fallback) {
 }
 
 export const config = {
-  host: process.env.HOST || '127.0.0.1',
+  host: process.env.HOST || '0.0.0.0',
   port: Number(process.env.PORT || 3000),
   databasePath: resolve(process.env.DATABASE_PATH || './data/tutor.sqlite'),
   supabase: {

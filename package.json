@@ -4,15 +4,19 @@
   "private": true,
   "type": "module",
   "engines": {
-    "node": ">=24.0.0"
+    "node": ">=22.0.0"
   },
   "scripts": {
     "start": "node server/index.mjs",
     "dev": "node --watch server/index.mjs",
+    "build": "node scripts/check.mjs",
+    "lint": "node scripts/check.mjs",
     "postinstall": "npm run prepare:ocr-assets",
     "prepare:ocr-assets": "node scripts/prepare-ocr-assets.mjs",
     "test": "node --test --test-concurrency=1 tests/*.test.mjs",
-    "check": "node scripts/check.mjs"
+    "check": "node scripts/check.mjs",
+    "db:backup": "node scripts/backup-sqlite.mjs",
+    "db:migrate:sqlite-to-pg": "node scripts/migrate-sqlite-to-postgres.mjs"
   },
   "dependencies": {
     "@tesseract.js-data/deu": "1.0.0",

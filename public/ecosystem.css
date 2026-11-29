@@ -149,6 +149,7 @@ details[open] > summary { margin-bottom:15px; }
 .guide-header h2 { font-size: 16px; margin: 0; }
 .guide-header p { white-space: nowrap; text-overflow: ellipsis; overflow: hidden; color: var(--muted); font-size:var(--text-small); }
 .guide-header .icon-button, .guide-history .icon-button { flex: 0 0 auto; }
+.guide-header .btn { flex: 0 0 auto; padding-inline: .55rem; font-size: var(--text-small); }
 .guide-log, .guide-history { flex: 1; min-height: 0; padding: .9rem; overflow-y: auto; overscroll-behavior: contain; }
 .guide-log { background: var(--background); }
 .guide-welcome, .guide-guest, .guide-loading, .guide-error { padding: 12px; font-size: 13px; }

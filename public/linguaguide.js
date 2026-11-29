@@ -252,7 +252,7 @@ export class LinguaGuide {
     this.panel.hidden = !this.opened;
     this.panel.inert = !this.opened;
     this.panel.innerHTML = `      <header class="guide-header">${avatar()}<div><h2 id="guide-heading">LinguaGuide</h2><p>${e(this.history ? 'Conversation history' : this.current.title)}</p></div>
-      ${this.userId ? button('History', 'history', `aria-pressed="${Boolean(this.history)}" ${disabled}`) : ''}
+      ${this.userId ? `${button('New', 'new', `aria-label="New conversation" ${disabled}`)}${button('History', 'history', `aria-pressed="${Boolean(this.history)}" ${disabled}`)}` : ''}
       ${button(icon('close'), 'close', 'aria-label="Close LinguaGuide"', 'icon-button')}</header>
       ${this.error ? `<div class="guide-error" role="alert">${e(this.error)}${this.failed ? `<div>${this.failed.stale ? button('Reload conversation', 'reload') : button('Retry', 'retry')}${button('Back to message', 'edit-message')}</div>` : ''}</div>` : ''}
       ${this.loading ? '<div class="guide-loading" role="status"><span class="spinner" aria-hidden="true"></span>Loading conversation…</div>' : ''}
