@@ -5,7 +5,7 @@ import { randomUUID } from 'node:crypto';
 import { AppError } from './errors.mjs';
 import { SQLiteGuideStore, searchPattern } from './guide-store.mjs';
 import { languageProfileValues, learningWrites } from './learning/commit.mjs';
-import { summarizeLearning } from './learning/analytics.mjs';
+import { summarizeActivity, summarizeLearning } from './learning/analytics.mjs';
 import { translationTools } from '../public/catalog.js';
 import { languageMap } from '../public/languages.js';
 
@@ -179,9 +179,9 @@ export class Repository {
       daily_minutes = excluded.daily_minutes, preferences = excluded.preferences, updated_at = excluded.updated_at`)
       .run(...languageProfileValues(userId, profile), now());
   }
-  profiles(userId) {
+  profiles(userId, today) {
     return this.db.prepare('SELECT language FROM language_profiles WHERE user_id = ? ORDER BY updated_at DESC').all(userId)
-      .map(row => ({ ...this.profile(userId, row.language), stats: this.stats(userId, row.language) }));
+      .map(row => ({ ...this.profile(userId, row.language), stats: this.stats(userId, row.language, today) }));
   }
   assertProfileEditable(userId) {
     if (this.db.prepare("SELECT 1 FROM agent_runs WHERE user_id = ? AND status = 'running'").get(userId)) {
@@ -241,50 +241,54 @@ export class Repository {
     return insights;
   }
   vocabulary(userId, language) {
-    return this.db.prepare('SELECT * FROM vocabulary WHERE user_id = ? AND language = ? ORDER BY due_at LIMIT 300').all(userId, language)
+    return this.db.prepare(`SELECT v.*, coalesce(r.review_count, 0) AS review_count FROM vocabulary v
+      LEFT JOIN (SELECT word_id, count(*) AS review_count FROM reviews WHERE user_id = ? GROUP BY word_id) r ON r.word_id = v.id
+      WHERE v.user_id = ? AND v.language = ? ORDER BY v.due_at LIMIT 300`).all(userId, userId, language)
       .map(row => ({ id: row.id, term: row.term, translation: row.translation, example: row.example,
-        tags: parse(row.tags, []), dueAt: row.due_at, repetitions: row.repetitions, intervalDays: row.interval_days, ease: row.ease }));
+        tags: parse(row.tags, []), dueAt: row.due_at, reviewCount: row.review_count, repetitions: row.repetitions, intervalDays: row.interval_days, ease: row.ease }));
   }
   word(userId, language, wordId) {
     const row = this.db.prepare('SELECT * FROM vocabulary WHERE id = ? AND user_id = ? AND language = ?').get(wordId, userId, language);
     if (!row) throw new AppError(404, 'WORD_NOT_FOUND', 'This vocabulary word was not found.');
     return row;
   }
-  stats(userId, language) {
-    const rows = this.db.prepare('SELECT created_at, duration_seconds, score, kind FROM attempts WHERE user_id = ? AND language = ? ORDER BY created_at DESC').all(userId, language);
-    const weekStart = Date.now() - 7 * 86400000;
-    const dates = new Set(rows.map(row => row.created_at.slice(0, 10)));
-    let cursor = new Date();
-    if (!dates.has(cursor.toISOString().slice(0, 10))) cursor.setUTCDate(cursor.getUTCDate() - 1);
-    let streak = 0;
-    while (dates.has(cursor.toISOString().slice(0, 10))) { streak++; cursor.setUTCDate(cursor.getUTCDate() - 1); }
-    const week = Array.from({ length: 7 }, (_, i) => {
-      const date = new Date(); date.setUTCDate(date.getUTCDate() - 6 + i);
-      const day = date.toISOString().slice(0, 10);
-      return { date: day, minutes: Math.round(rows.filter(row => row.created_at.startsWith(day)).reduce((sum, row) => sum + row.duration_seconds, 0) / 60) };
-    });
-    const counts = this.db.prepare('SELECT COUNT(*) AS total, SUM(CASE WHEN due_at <= ? THEN 1 ELSE 0 END) AS due, SUM(CASE WHEN repetitions >= 3 THEN 1 ELSE 0 END) AS practiced FROM vocabulary WHERE user_id = ? AND language = ?').get(now(), userId, language);
-    return { sessions: rows.length, streak, weeklyMinutes: Math.round(rows.filter(row => Date.parse(row.created_at) >= weekStart).reduce((sum, row) => sum + row.duration_seconds, 0) / 60),
-      totalWords: counts.total, dueWords: counts.due || 0, practicedWords: counts.practiced || 0, week,
-      recentScores: rows.filter(row => row.score !== null).slice(0, 7).map(row => ({ score: row.score, kind: row.kind, date: row.created_at })) };
+  dailyActivity(userId, language) {
+    return this.db.prepare(`SELECT substr(created_at, 1, 10) AS day, count(*) AS attempts, sum(duration_seconds) AS seconds
+      FROM attempts WHERE user_id = ? AND language = ? GROUP BY day`).all(userId, language);
   }
-  analytics(userId, profile, dueWords) {
+  stats(userId, language, today = Date.now()) {
+    const summary = summarizeActivity(this.dailyActivity(userId, language), today);
+    const counts = this.db.prepare(`SELECT count(*) AS totalWords, count(CASE WHEN due_at <= ? THEN 1 END) AS dueWords,
+      count(CASE WHEN repetitions >= 3 THEN 1 END) AS practicedWords FROM vocabulary WHERE user_id = ? AND language = ?`)
+      .get(new Date(today).toISOString(), userId, language);
+    const { totalReviews } = this.db.prepare(`SELECT count(*) AS totalReviews FROM reviews r
+      JOIN vocabulary v ON v.id = r.word_id AND v.user_id = r.user_id WHERE v.user_id = ? AND v.language = ?`).get(userId, language);
+    const recentScores = this.db.prepare(`SELECT score, kind, created_at AS date FROM attempts
+      WHERE user_id = ? AND language = ? AND score IS NOT NULL ORDER BY created_at DESC, rowid DESC LIMIT 7`).all(userId, language);
+    return { ...counts, totalReviews, sessions: summary.sessions, streak: summary.streak, weeklyMinutes: summary.weekly.minutes,
+      weeklySeconds: summary.weekly.seconds, week: summary.week, recentScores };
+  }
+  analytics(userId, profile, dueWords, today = Date.now()) {
     const scope = [userId, profile.language];
-    const activity = this.db.prepare(`SELECT substr(created_at, 1, 10) AS day, count(*) AS attempts, sum(duration_seconds) AS seconds
-      FROM attempts WHERE user_id = ? AND language = ? GROUP BY day`).all(...scope);
+    const timestamp = new Date(today).toISOString();
+    const activity = this.dailyActivity(...scope);
     const evidence = this.db.prepare(`SELECT a.kind, a.result, a.created_at, json_extract(l.content, '$.skill') AS skill
       FROM attempts a LEFT JOIN activities l ON l.id = a.activity_id AND l.user_id = a.user_id AND l.language = a.language
-      WHERE a.user_id = ? AND a.language = ? AND a.created_at >= date('now', 'start of month', '-1 month')
-        AND a.kind IN ('quiz','speaking','listening','writing')`).all(...scope);
-    const words = this.db.prepare("SELECT count(*) AS total FROM vocabulary WHERE user_id = ? AND language = ? AND created_at >= date('now', 'start of month')").get(...scope).total;
+      WHERE a.user_id = ? AND a.language = ? AND a.created_at >= date(?, 'start of month', '-1 month')
+        AND a.kind IN ('quiz','speaking','listening','writing')`).all(...scope, timestamp);
+    const words = this.db.prepare("SELECT count(*) AS total FROM vocabulary WHERE user_id = ? AND language = ? AND created_at >= date(?, 'start of month')").get(...scope, timestamp).total;
     const lessons = this.db.prepare("SELECT count(*) AS total FROM activities WHERE user_id = ? AND language = ? AND kind = 'lesson' AND completed_at IS NOT NULL").get(...scope).total;
     const grammarChecks = this.db.prepare("SELECT count(*) AS total FROM tool_history WHERE user_id = ? AND language = ? AND tool = 'grammar-check'").get(...scope).total;
     const upcoming = this.db.prepare("SELECT id, content FROM activities WHERE user_id = ? AND language = ? AND kind = 'lesson' AND completed_at IS NULL ORDER BY rowid DESC LIMIT 1").get(...scope);
-    return summarizeLearning({ activity, evidence, words, lessons, dueWords, grammarChecks, upcoming, profile });
+    return summarizeLearning({ activity, evidence, words, lessons, dueWords, grammarChecks, upcoming, profile, today });
   }
-  notifications(userId, offset = 0) {
-    const rows = this.db.prepare('SELECT id, title, created_at AS createdAt, read_at AS readAt FROM notifications WHERE user_id = ? ORDER BY created_at DESC, id DESC LIMIT 21 OFFSET ?').all(userId, offset);
-    const unread = this.db.prepare('SELECT count(*) AS total FROM notifications WHERE user_id = ? AND read_at IS NULL').get(userId).total;
+  notifications(userId, offset = 0, language = null) {
+    const scope = [userId, language, language];
+    const owned = `FROM notifications n JOIN activities a ON a.id = n.activity_id AND a.user_id = n.user_id
+      WHERE n.user_id = ? AND (? IS NULL OR a.language = ?)`;
+    const rows = this.db.prepare(`SELECT n.id, n.title, n.created_at AS createdAt, n.read_at AS readAt
+      ${owned} ORDER BY n.created_at DESC, n.id DESC LIMIT 21 OFFSET ?`).all(...scope, offset);
+    const unread = this.db.prepare(`SELECT count(*) AS total ${owned} AND n.read_at IS NULL`).get(...scope).total;
     return { notifications: rows.slice(0, 20), unread, nextOffset: rows.length > 20 ? offset + 20 : null };
   }
   readNotification(userId, id) {
@@ -356,8 +360,9 @@ export class Repository {
         steps: this.db.prepare('SELECT agent, status, started_at, finished_at, error_code FROM run_steps WHERE run_id = ? ORDER BY rowid').all(row.id)
           .map(step => ({ agent: step.agent, status: step.status, startedAt: step.started_at, finishedAt: step.finished_at, errorCode: step.error_code })) }));
   }
-  toolHistory(userId) {
-    return this.db.prepare('SELECT id, language, tool, input, result, created_at, favourite FROM tool_history WHERE user_id = ? ORDER BY rowid DESC LIMIT 15').all(userId)
+  toolHistory(userId, language = null) {
+    return this.db.prepare(`SELECT id, language, tool, input, result, created_at, favourite FROM tool_history
+      WHERE user_id = ? AND (? IS NULL OR language = ?) ORDER BY rowid DESC LIMIT 15`).all(userId, language, language)
       .map(mapToolRecord);
   }
   communication(userId, id) {

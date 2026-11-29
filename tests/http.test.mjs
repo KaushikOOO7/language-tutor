@@ -4,6 +4,9 @@ import { once } from 'node:events';
 import { randomUUID } from 'node:crypto';
 import { createApplication } from '../server/app.mjs';
 import { AIService } from '../server/ai/providers.mjs';
+import { validateWav } from '../server/ai/speech.mjs';
+import { imageOcrAssetPath } from '../public/image-ocr.js';
+import { pdfAssetPath } from '../public/pdf-extraction.js';
 import { setup, profile, wav } from './fixtures.mjs';
 
 async function serve(t, disabled = false) {
@@ -116,12 +119,20 @@ test('profile, preference, tool history and search endpoints preserve account bo
   const translated = await env.request('/api/tools/translate',{text:'Hello!',sourceLanguage:'English',targetLanguage:'Kannada',learn:false},cookie);
   assert.equal(translated.status,200);assert.ok(translated.body.toolResult.text);
   const dashboard = await env.request('/api/dashboard',undefined,cookie);
-  assert.equal(dashboard.body.toolHistory.length,1);assert.equal(dashboard.body.preferences.translationTarget,'Kannada');
+  assert.deepEqual(dashboard.body.toolHistory, []);
+  assert.equal(dashboard.body.preferences.translationTarget, 'Kannada');
+  assert.equal((await env.request('/api/profiles/select', { language: 'Kannada' }, cookie)).status, 200);
+  const kannadaDashboard = await env.request('/api/dashboard', undefined, cookie);
+  assert.equal(kannadaDashboard.body.toolHistory.length, 1);
+  assert.equal(kannadaDashboard.body.toolHistory[0].id, translated.body.toolRecordId);
+  assert.equal((await env.request('/api/profiles/select', { language: 'Spanish' }, cookie)).status, 200);
   const search = await env.request('/api/search?q=Kannada',undefined,cookie);
   assert.ok(search.body.results.some(result => result.type === 'profile' && result.language === 'Kannada'));
   await env.request('/api/workflows/conversation',{message:'Yo tener café'},cookie);
   assert.ok((await env.request('/api/search?q=coffee',undefined,cookie)).body.results.some(result => result.type === 'word'));
   const other = await env.register('other-ecosystem@example.com');
+  assert.equal((await env.request('/api/profiles', { ...profile, language: 'Kannada' }, other.cookie)).status, 200);
+  assert.equal((await env.request('/api/profiles/select', { language: 'Kannada' }, other.cookie)).status, 200);
   assert.equal((await env.request('/api/dashboard',undefined,other.cookie)).body.toolHistory.length,0);
   assert.equal((await env.request('/api/search?q=coffee',undefined,other.cookie)).body.results.some(result => result.type === 'word'),false);
   const generated = await env.request('/api/workflows/createActivity',{kind:'quiz'},cookie);
@@ -130,6 +141,8 @@ test('profile, preference, tool history and search endpoints preserve account bo
 
 test('speech-to-text can use configured speech independently of an AI provider',async t => {
   const env = await serve(t,true);const {cookie} = await env.register('transcript@example.com');
+  assert.equal((await env.request('/api/profiles', { ...profile, language: 'English' }, cookie)).status, 200);
+  assert.equal((await env.request('/api/profiles/select', { language: 'English' }, cookie)).status, 200);
   env.speech.status = () => ({configured:true,provider:'test-speech'});
   env.speech.transcribe = async () => ({transcript:'Actual test transcript.',durationSeconds:2,pronunciation:null,source:'test-speech',limitation:'No pronunciation measured.'});
   const result = await env.request('/api/tools/stt',{audioBase64:wav().toString('base64'),sourceLanguage:'English'},cookie);
@@ -146,6 +159,181 @@ test('OCR-dependent requests require configuration and native TTS is not faked o
   assert.equal(pdf.status,503);assert.equal(pdf.body.error.code,'OCR_NOT_CONFIGURED');
   assert.equal((await env.request('/api/tools/tts',{text:'hello'},cookie)).status,400);
   assert.equal(env.provider.calls.length,0);
+});
+
+test('browser OCR assets are served from the app origin and page readiness does not require Azure', async t => {
+  const env = await serve(t);
+  const { body: status } = await env.request('/api/status');
+  assert.equal(status.ocr.configured, false);
+  for (const id of ['image-translate', 'camera-translate']) {
+    assert.equal(status.tools.find(tool => tool.id === id).ready, true);
+  }
+  const page = await fetch(env.base);
+  assert.match(page.headers.get('content-security-policy'), /worker-src 'self'/);
+  assert.match(page.headers.get('content-security-policy'), /img-src 'self' data: blob:/);
+  assert.doesNotMatch(page.headers.get('content-security-policy'), /wasm-unsafe-eval/);
+  const worker = await fetch(env.base + imageOcrAssetPath + 'worker.min.js', { method: 'HEAD' });
+  assert.equal(worker.status, 200);
+  assert.match(worker.headers.get('content-type'), /javascript/);
+  assert.match(worker.headers.get('content-security-policy'), /'wasm-unsafe-eval'/);
+  assert.doesNotMatch(worker.headers.get('content-security-policy'), /'unsafe-eval'/);
+  const core = await fetch(env.base + imageOcrAssetPath + 'tesseract-core-lstm.wasm.js', { method: 'HEAD' });
+  assert.equal(core.status, 200);
+  assert.match(core.headers.get('content-type'), /javascript/);
+  const model = await fetch(env.base + imageOcrAssetPath + 'kan.traineddata.gz', { method: 'HEAD' });
+  assert.equal(model.status, 200);
+  assert.equal(model.headers.get('content-type'), 'application/gzip');
+  assert.equal(model.headers.get('content-encoding'), null);
+});
+
+test('the pinned PDF modules and decoders use the existing same-origin asset delivery', async t => {
+  const env = await serve(t);
+  const main = await fetch(env.base + pdfAssetPath + 'pdf.min.mjs', { method: 'HEAD' });
+  assert.equal(main.status, 200);
+  assert.match(main.headers.get('content-type'), /javascript/);
+  const worker = await fetch(env.base + pdfAssetPath + 'pdf.worker.min.mjs', { method: 'HEAD' });
+  assert.equal(worker.status, 200);
+  assert.match(worker.headers.get('content-type'), /javascript/);
+  assert.match(worker.headers.get('content-security-policy'), /'wasm-unsafe-eval'/);
+  assert.doesNotMatch(worker.headers.get('content-security-policy'), /'unsafe-eval'/);
+  const decoder = await fetch(env.base + pdfAssetPath + 'wasm/openjpeg.wasm', { method: 'HEAD' });
+  assert.equal(decoder.status, 200);
+  assert.equal(decoder.headers.get('content-type'), 'application/wasm');
+});
+
+const mediaUploads = [
+  { tool: 'image-translate', filename: 'photo.jpg', mimeType: 'image/jpeg', bytes: Buffer.from([255, 216, 255, 224]) },
+  { tool: 'camera-translate', filename: 'capture.png', mimeType: 'image/png', bytes: Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]) },
+  { tool: 'documents', filename: 'scan.pdf', mimeType: 'application/pdf', bytes: Buffer.from('%PDF-1.7\n') },
+];
+
+test('all three media tools translate browser-extracted plain text and save private history with Azure disabled', async t => {
+  const env = await serve(t);
+  const { cookie } = await env.register();
+  const other = await env.register('other-extraction@example.com');
+  const extractedText = 'Bonjour <b>texte imprimé</b> &amp;\nUne deuxième ligne.';
+  const saved = [];
+  assert.equal((await env.request('/api/status')).body.ocr.configured, false);
+  for (const { tool, filename } of mediaUploads) {
+    const response = await env.request(`/api/tools/${tool}`, {
+      filename: `incoming/scans\\${filename}`, extractedText, sourceLanguage: 'French', targetLanguage: 'English', tone: 'formal',
+      isHTML: true, extractionSource: 'azure-document-intelligence',
+    }, cookie);
+    assert.equal(response.status, 200, tool);
+    const { toolRecordId, toolResult } = response.body;
+    assert.ok(toolRecordId);
+    assert.equal(toolResult.extractedText, extractedText);
+    assert.equal(toolResult.extractionSource, 'browser-extracted-text');
+    assert.equal(toolResult.tone, 'formal');
+    assert.equal(toolResult.kind, tool === 'documents' ? 'document' : 'translation');
+    saved.push({ tool, filename: `incoming_scans_${filename}`, toolRecordId, toolResult });
+  }
+  const calls = env.provider.calls.filter(call => ['translation', 'document'].includes(call.id));
+  assert.deepEqual(calls.map(call => call.task.operation), mediaUploads.map(upload => upload.tool));
+  assert.deepEqual(calls.map(call => call.task.text), mediaUploads.map(() => extractedText));
+
+  const { body: history } = await env.request('/api/translations', undefined, cookie);
+  assert.equal(history.translations.length, saved.length);
+  for (const { tool, filename, toolRecordId, toolResult } of saved) {
+    const record = history.translations.find(row => row.id === toolRecordId);
+    assert.equal(record.tool, tool);
+    assert.equal(record.language, 'English');
+    assert.equal(record.input.filename, filename);
+    assert.equal(record.input.text, extractedText);
+    assert.deepEqual(record.result, toolResult);
+  }
+  const dashboard = await env.request('/api/dashboard', undefined, cookie);
+  assert.equal(dashboard.body.profile.language, 'Spanish');
+  assert.deepEqual(dashboard.body.toolHistory, []);
+  assert.deepEqual((await env.request('/api/translations', undefined, other.cookie)).body.translations, []);
+  const favourite = { id: saved[0].toolRecordId, favourite: true };
+  assert.equal((await env.request('/api/translations/favourite', favourite, other.cookie)).status, 404);
+  assert.equal((await env.request('/api/translations/favourite', favourite, cookie)).status, 200);
+  const favourites = await env.request('/api/translations?favourites=true', undefined, cookie);
+  assert.deepEqual(favourites.body.translations.map(record => record.id), [favourite.id]);
+});
+
+test('media tools require authentication and exactly one valid input method', async t => {
+  const env = await serve(t);
+  const { cookie } = await env.register();
+  for (const { tool, filename, bytes } of mediaUploads) {
+    const path = `/api/tools/${tool}`;
+    const fileBase64 = bytes.toString('base64');
+    const unauthorized = await env.request(path, { filename, extractedText: 'Bonjour' });
+    assert.equal(unauthorized.status, 401, tool);
+    assert.equal(unauthorized.body.error.code, 'AUTH_REQUIRED');
+    const invalid = [
+      ['missing input', {}, 400, 'INVALID_TOOL_INPUT'],
+      ['empty text', { extractedText: '' }, 400, 'INVALID_TOOL_INPUT'],
+      ['whitespace text', { extractedText: ' \n\t ' }, 400, 'INVALID_TOOL_INPUT'],
+      ['non-string text', { extractedText: { text: 'Bonjour' } }, 400, 'INVALID_TOOL_INPUT'],
+      ['text with a null byte', { extractedText: 'a\0b' }, 400, 'INVALID_TOOL_INPUT'],
+      ['both inputs', { extractedText: 'Bonjour', fileBase64 }, 400, 'INVALID_TOOL_INPUT'],
+      ['both fields including an empty file', { extractedText: 'Bonjour', fileBase64: '' }, 400, 'INVALID_TOOL_INPUT'],
+      ['both fields including null text', { extractedText: null, fileBase64 }, 400, 'INVALID_TOOL_INPUT'],
+      ['empty file', { fileBase64: '' }, 400, 'INVALID_UPLOAD'],
+      ['malformed file', { fileBase64: 'not-base64!' }, 400, 'INVALID_UPLOAD'],
+      ['oversized text', { extractedText: 'a'.repeat(24_001) }, 413, 'DOCUMENT_TOO_LONG'],
+      ['malformed language', { extractedText: 'Bonjour', targetLanguage: ['English'] }, 422, 'LANGUAGE_UNSUPPORTED'],
+    ];
+    for (const [scenario, input, status, code] of invalid) {
+      const response = await env.request(path, { filename, ...input }, cookie);
+      assert.equal(response.status, status, `${tool}: ${scenario}`);
+      assert.equal(response.body.error.code, code, `${tool}: ${scenario}`);
+    }
+  }
+  assert.equal(env.provider.calls.length, 0);
+  assert.deepEqual((await env.request('/api/translations', undefined, cookie)).body.translations, []);
+});
+
+test('browser-extracted documents accept 24,000 characters and retain the section limit', async t => {
+  const env = await serve(t);
+  const { cookie } = await env.register();
+  const extractedText = 'a'.repeat(24_000);
+  const response = await env.request('/api/tools/documents', { filename: 'scan.pdf', extractedText }, cookie);
+  assert.equal(response.status, 200);
+  assert.equal(response.body.toolResult.sections, 8);
+  const sections = env.provider.calls.filter(call => call.id === 'document').map(call => call.task.text);
+  assert.ok(sections.every(text => text.length <= 3000));
+  assert.equal(sections.join(''), extractedText);
+
+  const tooManySections = Array(12).fill('a'.repeat(1600)).join('\n');
+  const previousCalls = env.provider.calls.length;
+  const rejected = await env.request('/api/tools/documents', { filename: 'long.pdf', extractedText: tooManySections }, cookie);
+  assert.equal(rejected.status, 413);
+  assert.equal(rejected.body.error.code, 'DOCUMENT_TOO_LONG');
+  assert.equal(env.provider.calls.length, previousCalls);
+  assert.equal((await env.request('/api/translations', undefined, cookie)).body.translations.length, 1);
+});
+
+test('raw media still uses the configured Azure OCR adapter', async t => {
+  const env = await serve(t);
+  const { cookie } = await env.register();
+  const ocr = env.orchestrator.services.ocr;
+  ocr.settings = { provider: 'azure-document-intelligence', apiKey: 'fixture-key', baseUrl: 'https://ocr.example' };
+  const operation = 'https://ocr.example/operations/1';
+  const recognizedText = 'Text returned by the OCR fixture.';
+  const requests = [];
+  ocr.fetch = async (url, options) => {
+    requests.push({ url, options });
+    return options.method === 'POST'
+      ? new Response(null, { status: 202, headers: { 'operation-location': operation } })
+      : Response.json({ status: 'succeeded', analyzeResult: { content: recognizedText, pages: [{}] } });
+  };
+  for (const { tool, filename, mimeType, bytes } of mediaUploads) {
+    const firstRequest = requests.length;
+    const response = await env.request(`/api/tools/${tool}`, { filename, fileBase64: bytes.toString('base64') }, cookie);
+    assert.equal(response.status, 200, tool);
+    assert.equal(response.body.toolResult.extractedText, recognizedText);
+    assert.equal(response.body.toolResult.extractionSource, 'azure-document-intelligence');
+    const [analysis, poll] = requests.slice(firstRequest);
+    assert.equal(requests.length - firstRequest, 2);
+    assert.match(analysis.url, /prebuilt-read:analyze/);
+    assert.equal(analysis.options.method, 'POST');
+    assert.equal(analysis.options.headers['Content-Type'], mimeType);
+    assert.deepEqual(analysis.options.body, bytes);
+    assert.equal(poll.url, operation);
+  }
 });
 
 test('LinguaGuide saves page-aware turns, asks for a skill, and isolates conversation history', async t => {
@@ -238,4 +426,114 @@ test('LinguaGuide validates model destinations and passes only the current learn
   assert.equal(calls[1].learnerContext.profile.language, profile.language);
   assert.deepEqual(calls[1].learnerContext.history, []);
   assert.equal(data.body.messages.at(-1).metadata.action.route, 'practice');
+});
+
+test('LinguaGuide switches prompt context by language and keeps one accessible thread', async t => {
+  const env = await serve(t);
+  const { cookie: owner } = await env.register();
+  const { cookie: other } = await env.register('other@example.com');
+  const id = randomUUID();
+  const historyUrl = `/api/guide/messages?id=${id}`;
+  const calls = [];
+  env.ai.provider = {
+    async complete({ prompt }) {
+      const { learnerContext, task } = JSON.parse(prompt);
+      calls.push({ learnerContext, task });
+      return { content: `Example for the ${learnerContext.profile.language} profile.`, destination: 'none', suggestions: [] };
+    },
+  };
+  const reply = (body, cookie = owner) => env.request('/api/guide/reply', { id, page: 'conversation', requestId: randomUUID(), ...body }, cookie);
+  const spanish = 'Could you suggest a response to the Spanish market example?';
+  const first = await reply({ revision: 0, message: spanish });
+  assert.equal(first.status, 200);
+  assert.equal(calls[0].learnerContext.profile.language, 'Spanish');
+  assert.deepEqual(calls[0].learnerContext.history, []);
+  assert.deepEqual(first.body.messages.map(row => row.language), ['Spanish', 'Spanish']);
+
+  assert.equal((await env.request('/api/profiles', { ...profile, language: 'French' }, owner)).status, 200);
+  const select = language => env.request('/api/profiles/select', { language }, owner);
+  assert.equal((await select('French')).status, 200);
+  assert.deepEqual((await env.request(historyUrl, undefined, owner)).body.messages, first.body.messages);
+
+  const wrongLanguage = await reply({ revision: 1, regenerate: first.body.messages.at(-1).id });
+  assert.equal(wrongLanguage.status, 409);
+  assert.equal(wrongLanguage.body.error.code, 'GUIDE_LANGUAGE_MISMATCH');
+  assert.equal(calls.length, 1);
+
+  const french = { revision: 1, requestId: randomUUID(), message: 'Could you explain the example about a French train station?' };
+  const second = await reply(french);
+  assert.equal(second.status, 200);
+  assert.equal(calls[1].learnerContext.profile.language, 'French');
+  assert.deepEqual(calls[1].learnerContext.history, []);
+  assert.deepEqual(second.body.messages.slice(0, 2), first.body.messages);
+  assert.deepEqual(second.body.messages.map(row => row.language), ['Spanish', 'Spanish', 'French', 'French']);
+  assert.deepEqual((await reply(french)).body, second.body);
+
+  assert.equal((await env.request(historyUrl, undefined, other)).status, 404);
+  assert.equal((await reply({ revision: 2, message: french.message }, other)).status, 404);
+  assert.deepEqual((await env.request('/api/guide/conversations', undefined, other)).body.conversations, []);
+  assert.equal(calls.length, 2);
+
+  assert.equal((await select('Spanish')).status, 200);
+  const followUp = 'Could you suggest another reply for that market example?';
+  const third = await reply({ revision: 2, message: followUp });
+  assert.equal(third.status, 200);
+  const spanishContext = first.body.messages.map(({ role, content }) => ({ role, content }));
+  assert.deepEqual(calls[2].learnerContext.history, spanishContext);
+  const regenerated = await reply({ revision: 3, regenerate: third.body.messages.at(-1).id });
+  assert.equal(regenerated.status, 200);
+  assert.deepEqual(calls[3].learnerContext.history, spanishContext);
+  assert.equal(calls[3].task.message, followUp);
+  assert.equal(regenerated.body.messages.length, 6);
+  assert.deepEqual((await env.request(historyUrl, undefined, owner)).body, regenerated.body);
+  assert.deepEqual((await env.request('/api/guide/conversations', undefined, owner)).body.conversations.map(row => row.id), [id]);
+});
+
+test('dashboard uses exact recorded seconds and distinguishes unavailable scores from measured zero', async t => {
+  const env = await serve(t);
+  const { cookie } = await env.register();
+  const workflow = (name, body) => env.request(`/api/workflows/${name}`, body, cookie);
+  const dashboard = () => env.request('/api/dashboard', undefined, cookie);
+  const generate = async kind => {
+    const response = await workflow('createActivity', { kind });
+    assert.equal(response.status, 200);
+    return response.body.activity.id;
+  };
+
+  const conversation = await workflow('conversation', { message: 'Yo tener café', durationSeconds: 12 });
+  assert.equal(conversation.status, 200);
+  assert.equal(conversation.body.scoreEvidence, null);
+  const { vocabulary: [word] } = (await dashboard()).body;
+  const recall = await workflow('review', { wordId: word.id, rating: 'good', durationSeconds: 9 });
+  assert.equal(recall.status, 200);
+  assert.equal(recall.body.scoreEvidence, null);
+
+  const quiz = await workflow('assessActivity', { activityId: await generate('quiz'), answers: [1, 1, 1], durationSeconds: 3 });
+  assert.equal(quiz.status, 200);
+  assert.deepEqual(quiz.body.scoreEvidence, { source: 'objective', value: 0 });
+
+  env.speech.status = () => ({ configured: true });
+  let speech = { transcript: 'Quiero un café.', source: 'openai-compatible', pronunciation: null };
+  env.speech.analyze = async ({ audio }) => ({ ...speech, durationSeconds: validateWav(audio).durationSeconds });
+  const speak = async seconds => workflow('speaking', { activityId: await generate('speaking'), audioBase64: wav(seconds).toString('base64'), durationSeconds: 600 });
+  const transcription = await speak(2);
+  assert.equal(transcription.status, 200);
+  assert.equal(transcription.body.scoreEvidence, null);
+  speech = { ...speech, source: 'azure-pronunciation-assessment', pronunciation: { pronunciation: 0, accuracy: 0, fluency: 0, completeness: 0, words: [] } };
+  const pronunciation = await speak(3);
+  assert.equal(pronunciation.status, 200);
+  assert.deepEqual(pronunciation.body.scoreEvidence, { source: 'azure-pronunciation', value: 0 });
+
+  const { analytics, stats, attempts } = (await dashboard()).body;
+  assert.equal(analytics.weekly.seconds, 29);
+  assert.equal(stats.weeklySeconds, 29);
+  assert.equal(analytics.week.reduce((sum, day) => sum + day.seconds, 0), analytics.weekly.seconds);
+  assert.equal(analytics.skills.find(skill => skill.id === 'speaking').score, 0);
+  assert.equal(analytics.skills.find(skill => skill.id === 'speaking').sessions, 1);
+  for (const row of attempts) {
+    const evidence = row.kind === 'quiz' ? quiz.body.scoreEvidence
+      : row.result.speechEvidence?.source === 'azure-pronunciation-assessment' ? pronunciation.body.scoreEvidence : null;
+    assert.deepEqual(row.scoreEvidence, evidence);
+    assert.equal(row.score, evidence?.value ?? null);
+  }
 });

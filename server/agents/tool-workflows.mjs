@@ -18,7 +18,7 @@ export async function prepareToolContext(repo, userId, request) {
 }
 
 export async function executeLanguageTool({ request, profile, invoke, group, serviceStep, services, signal, outputs, session, aiConfigured }) {
-  const { tool, sourceLanguage, targetLanguage } = request;
+  const { tool, sourceLanguage, targetLanguage, extractedText } = request;
   let text = request.text || ''; let extraction, speechEvidence, result;
   const externalTranslation = (method, args) => services.translation.status().provider === 'azure'
     ? serviceStep('translationService', () => services.translation[method]({ ...args, signal })) : Promise.resolve(null);
@@ -26,13 +26,15 @@ export async function executeLanguageTool({ request, profile, invoke, group, ser
     speechEvidence = await serviceStep('speechService', () => services.speech.transcribe({ audio:request.audio, locale:languageMap[sourceLanguage].locale, signal }));
     text = speechEvidence.transcript;
   }
-  if (request.file) {
+  if (extractedText !== undefined) {
+    extraction = { text: extractedText, source: 'browser-extracted-text' };
+  } else if (request.file) {
     extraction = await serviceStep(request.format.needsOCR ? 'ocrService' : 'documentParser', () => request.format.needsOCR
       ? services.ocr.extract({ bytes:request.file, mimeType:request.format.mimeType, signal }) : extractLocalDocument(request.file, request.format));
-    text = extraction.text;
   }
-  if (request.url) { extraction = await serviceStep('websiteReader', () => fetchPublicText(request.url, signal)); text = extraction.text; }
-  if (request.isHTML && !request.url) text = htmlToText(text);
+  if (request.url) extraction = await serviceStep('websiteReader', () => fetchPublicText(request.url, signal));
+  if (extraction) text = extraction.text;
+  if (request.isHTML && !extraction) text = htmlToText(text);
   if (!text.trim()) throw new AppError(422, 'NO_TEXT_FOUND', 'No readable text was available for this tool.');
   const task = { operation:tool, text, sourceLanguage, targetLanguage, tone:request.tone, purpose:request.purpose,
     dialect:profile.dialect, accent:profile.accent, fromScript:request.fromScript, toScript:request.toScript };

@@ -11,9 +11,19 @@ import { languageCatalog, languageMap, scriptNames } from '../public/languages.j
 import { toolCatalog, learningResources } from '../public/catalog.js';
 import { toolInput } from './tools/input.mjs';
 import { handleGuide } from './guide-api.mjs';
+import { attemptScore } from './learning/analytics.mjs';
+import { imageOcrAssetPath } from '../public/image-ocr.js';
+import { pdfAssetPath } from '../public/pdf-extraction.js';
 
 const publicDir = resolve('public');
 const mimeTypes = { '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.svg': 'image/svg+xml', '.webmanifest': 'application/manifest+json' };
+const ocrAssetDir = resolve(publicDir, imageOcrAssetPath.slice(1));
+const pdfAssetDir = resolve(publicDir, pdfAssetPath.slice(1));
+const ocrAssetTypes = { '.gz': 'application/gzip', '.txt': 'text/plain; charset=utf-8' };
+const pdfAssetTypes = { '.mjs': mimeTypes['.js'], '.wasm': 'application/wasm',
+  '.ttf': 'font/ttf', '.pfb': 'application/octet-stream', '.bcmap': 'application/octet-stream',
+  '.icc': 'application/octet-stream', '.txt': ocrAssetTypes['.txt'] };
+const ocrWorkerPolicy = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self'";
 
 function textField(value, label, max = 3000, min = 1) {
   if (typeof value !== 'string' || value.trim().length < min || value.length > max) throw new AppError(400, 'INVALID_INPUT', `${label} must contain ${min} to ${max} characters.`);
@@ -112,7 +122,7 @@ export function createApplication({ config, repository: repo, ai, speech, orches
     response.setHeader('Referrer-Policy', 'same-origin');
     response.setHeader('X-Frame-Options', 'DENY');
     response.setHeader('Permissions-Policy', 'microphone=(self), camera=(self)');
-    response.setHeader('Content-Security-Policy', "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; media-src 'self' blob:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'");
+    response.setHeader('Content-Security-Policy', "default-src 'self'; script-src 'self'; worker-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self'; media-src 'self' blob:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'");
     try {
       const url = new URL(request.url, 'http://localhost');
       const path = url.pathname;
@@ -186,7 +196,8 @@ export function createApplication({ config, repository: repo, ai, speech, orches
           send(response, 200, { ok: true }); return;
         }
         if (path === '/api/notifications' && method === 'GET') {
-          send(response, 200, await repo.notifications(userId, pageOffset(url))); return;
+          const language = url.searchParams.get('scope') === 'language' ? profile.language : undefined;
+          send(response, 200, await repo.notifications(userId, pageOffset(url), language)); return;
         }
         if (path === '/api/notifications/read' && method === 'POST') {
           const body = await readJSON(request);
@@ -194,19 +205,26 @@ export function createApplication({ config, repository: repo, ai, speech, orches
           send(response, 200, { ok: true }); return;
         }
         if (method === 'GET' && path === '/api/dashboard') {
-          const stats = await repo.stats(userId, profile.language);
-          const analytics = await repo.analytics(userId, profile, stats.dueWords);
-          const plan = await repo.plan(userId, profile.language);
+          const { language } = profile;
+          const asOf = Date.now();
+          const stats = await repo.stats(userId, language, asOf);
+          const analytics = await repo.analytics(userId, profile, stats.dueWords, asOf);
+          const plan = await repo.plan(userId, language);
           if (plan) delete plan.memory;
-          send(response, 200, { user: await repo.user(userId), profile, stats, analytics, notifications: await repo.notifications(userId),
-            vocabulary: await repo.vocabulary(userId, profile.language), plan,
-            insights: await repo.insights(userId, profile.language),
-            profiles:await repo.profiles(userId), preferences:await repo.preferences(userId), toolHistory:await repo.toolHistory(userId),
-            conversation: await repo.conversation(userId, profile.language), activity: publicActivity(await repo.latestActivity(userId, profile.language)),
-            attempts: (await repo.attempts(userId, profile.language)).map(row => ({ ...row, result: redactResults(row.result) })),
-            runs: await repo.runs(userId) }); return;
+          send(response, 200, { user: await repo.user(userId), profile, stats, analytics, notifications: await repo.notifications(userId, 0, language),
+            vocabulary: await repo.vocabulary(userId, language), plan, insights: await repo.insights(userId, language),
+            profiles: await repo.profiles(userId, asOf), preferences: await repo.preferences(userId), toolHistory: await repo.toolHistory(userId, language),
+            conversation: await repo.conversation(userId, language), activity: publicActivity(await repo.latestActivity(userId, language)),
+            attempts: (await repo.attempts(userId, language)).map(row => {
+              const scoreEvidence = attemptScore(row.kind, row.result);
+              return { ...row, score: scoreEvidence?.value ?? null, scoreEvidence, result: redactResults(row.result) };
+            }),
+            runs: await repo.runs(userId, language) }); return;
         }
-        if (method === 'GET' && path === '/api/runs') { send(response, 200, { runs: await repo.runs(userId) }); return; }
+        if (method === 'GET' && path === '/api/runs') {
+          const language = url.searchParams.get('scope') === 'language' ? profile.language : undefined;
+          send(response, 200, { runs: await repo.runs(userId, language) }); return;
+        }
         if (method === 'GET' && path === '/api/profiles') { send(response,200,{ profiles:await repo.profiles(userId), activeLanguage:profile.language }); return; }
         if (method === 'POST' && path === '/api/profiles') { send(response,200,{ profile:await repo.addProfile(userId,profileInput(await readJSON(request))) }); return; }
         if (method === 'POST' && path === '/api/profiles/select') {
@@ -248,11 +266,19 @@ export function createApplication({ config, repository: repo, ai, speech, orches
       if (!['GET', 'HEAD'].includes(method)) throw new AppError(405, 'METHOD_NOT_ALLOWED', 'This HTTP method is not supported.');
       const asset = path === '/' ? 'index.html' : decodeURIComponent(path).replace(/^\/+/, '');
       const target = resolve(publicDir, asset);
-      if (!target.startsWith(publicDir + sep) || !mimeTypes[extname(target)]) throw new AppError(404, 'NOT_FOUND', 'This page was not found.');
+      const isOcrAsset = target.startsWith(ocrAssetDir + sep);
+      const isPdfAsset = target.startsWith(pdfAssetDir + sep);
+      const extension = extname(target);
+      const assetTypes = isPdfAsset ? pdfAssetTypes : isOcrAsset ? ocrAssetTypes : {};
+      const type = mimeTypes[extension] || assetTypes[extension];
+      if (!target.startsWith(publicDir + sep) || !type) throw new AppError(404, 'NOT_FOUND', 'This page was not found.');
       let contents;
       try { contents = await readFile(target); }
       catch { throw new AppError(404, 'NOT_FOUND', 'This page was not found.'); }
-      response.writeHead(200, { 'Content-Type': mimeTypes[extname(target)], 'Cache-Control': 'no-cache' });
+      if (target === resolve(ocrAssetDir, 'worker.min.js') || target === resolve(pdfAssetDir, 'pdf.worker.min.mjs')) {
+        response.setHeader('Content-Security-Policy', ocrWorkerPolicy);
+      }
+      response.writeHead(200, { 'Content-Type': type, 'Cache-Control': isOcrAsset || isPdfAsset ? 'public, max-age=31536000, immutable' : 'no-cache' });
       response.end(method === 'HEAD' ? undefined : contents);
     } catch (error) {
       const visible = publicError(error);

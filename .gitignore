@@ -3,4 +3,16 @@ data/
 node_modules/
 coverage/
 artifacts/
+/public/ocr-assets/
 *.log
+.env
+.env.*
+!.env.example
+
+data/
+backups/
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+
+node_modules/

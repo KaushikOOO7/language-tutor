@@ -3,6 +3,7 @@ import { AppError, publicError } from '../errors.mjs';
 import { languages } from '../config.mjs';
 import { toolCatalog } from '../../public/catalog.js';
 import { scheduleReview } from '../learning/spaced-repetition.mjs';
+import { attemptScore } from '../learning/analytics.mjs';
 import { publicActivity } from '../database.mjs';
 import { executeLanguageTool, prepareToolContext } from './tool-workflows.mjs';
 import { TranslationService } from '../ai/translation.mjs';
@@ -194,6 +195,7 @@ export class AgentOrchestrator {
       }));
       return { runId, language, outputs: publicOutputs, activity: publicActivity(savedActivity),
         ...(toolExecution ? { toolResult:toolExecution.result, toolRecordId } : {}),
+        ...(kind ? { scoreEvidence: attemptScore(kind, input) } : {}),
         ...(input.objectiveResults ? { objectiveResults: input.objectiveResults, score } : {}),
         ...(input.speechEvidence ? { speechEvidence: input.speechEvidence } : {}),
         ...(review ? { nextReviewAt: review.dueAt } : {}) };

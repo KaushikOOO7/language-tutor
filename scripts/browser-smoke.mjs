@@ -10,6 +10,9 @@ import { SpeechService } from '../server/ai/speech.mjs';
 import { AgentOrchestrator } from '../server/agents/orchestrator.mjs';
 import { createApplication } from '../server/app.mjs';
 import { TestProvider } from '../tests/fixtures.mjs';
+import { routes } from '../public/catalog.js';
+import { verifyBrowserOcr } from './browser-ocr-smoke.mjs';
+import { verifyBrowserPdf } from './browser-pdf-smoke.mjs';
 
 const debugging = process.env.BROWSER_DEBUG_URL || 'http://127.0.0.1:9223';
 const appUrl = process.env.BROWSER_APP_URL || 'http://localhost:3000';
@@ -41,12 +44,13 @@ async function evaluate(expression) {
   if (result.exceptionDetails) throw new Error(result.exceptionDetails.exception?.description || result.exceptionDetails.text);
   return result.result.value;
 }
-async function waitFor(expression) {
-  for (let i = 0; i < 60; i++) { if (await evaluate(expression)) return; await new Promise(resolve => setTimeout(resolve, 100)); }
+async function waitFor(expression, attempts = 60) {
+  for (let i = 0; i < attempts; i++) { if (await evaluate(expression)) return; await new Promise(resolve => setTimeout(resolve, 100)); }
   throw new Error(`Browser condition timed out: ${expression}`);
 }
 try {
   await call('Page.enable'); await call('Runtime.enable'); await call('Log.enable');
+  await call('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: 'light' }] });
   await call('Emulation.setDeviceMetricsOverride', { width: 1440, height: 1100, deviceScaleFactor: 1, mobile: false });
   await call('Page.navigate', { url: appUrl });
   await waitFor("document.querySelector('.hero') && document.querySelector('.preview-notice')");
@@ -71,8 +75,18 @@ try {
   await evaluate("document.querySelector('[data-action=toggle-theme]').click()");
   await evaluate("document.querySelector('[data-action=auth]').click()");
   await waitFor("document.querySelector('#modal').open && document.querySelector('#auth-form')");
+  assert.equal(await evaluate('document.activeElement.id'), 'name');
+  await evaluate("document.querySelector('#auth-form').requestSubmit()");
+  assert.equal(await evaluate("document.querySelector('#email').getAttribute('aria-invalid')"), 'true');
+  assert.equal(await evaluate("Boolean(document.querySelector('#email-error').textContent)"), true);
+  await evaluate("document.querySelector('[data-action=password-visibility]').click()");
+  assert.equal(await evaluate("document.querySelector('#password').type"), 'text');
+  await evaluate("document.querySelector('[data-action=password-visibility]').click()");
+  assert.equal(await evaluate("document.querySelector('#password').type"), 'password');
   await evaluate("document.querySelector('[data-action=auth-mode]').click()");
   assert.equal(await evaluate("document.querySelector('#auth-form').dataset.mode"), 'login');
+  assert.equal(await evaluate('document.activeElement.id'), 'email');
+  await writeFile(join(artifacts, 'login.png'), Buffer.from((await call('Page.captureScreenshot', { format: 'png' })).data, 'base64'));
   await evaluate("document.querySelector('[data-action=close-modal]').click()");
   await evaluate("location.hash = 'dashboard'"); await waitFor("Boolean(document.querySelector('.hero'))");
   await call('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
@@ -86,13 +100,35 @@ try {
   await evaluate("location.hash = 'dashboard'");await waitFor("Boolean(document.querySelector('.hero'))");
   await evaluate("document.querySelector('[data-action=menu]').click()");
   assert.equal(await evaluate("document.querySelector('.sidebar').classList.contains('open')"), true);
+  assert.equal(await evaluate("document.activeElement.classList.contains('mobile-sidebar-close')"), true);
+  assert.equal(await evaluate("document.querySelector('.main').inert && document.querySelector('#linguaguide').inert"), true);
+  await evaluate("document.dispatchEvent(new KeyboardEvent('keydown', { key:'Escape', bubbles:true, cancelable:true }))");
+  assert.equal(await evaluate("document.activeElement.classList.contains('mobile-menu')"), true);
+  assert.equal(await evaluate("!document.querySelector('.sidebar').classList.contains('open')"), true);
+  await evaluate("document.querySelector('.mobile-menu').click()");
   await evaluate("document.querySelector('[data-route=vocabulary]').click()");
   await waitFor("Boolean(document.querySelector('.flashcard'))");
+  assert.equal(await evaluate("document.activeElement.id === 'page-title' && document.querySelector('[aria-current=page]').dataset.route === 'vocabulary'"), true);
   await evaluate("document.querySelector('[data-action=reveal]').click()");
   assert.equal(await evaluate("document.querySelector('.translation').textContent"), 'to make the most of');
   await evaluate("document.querySelector('[data-action=review]').click()");
   assert.equal(await evaluate("document.querySelector('#modal').open"), true);
+  assert.equal(await evaluate("document.querySelector('#modal').scrollWidth <= document.querySelector('#modal').clientWidth"), true);
+  await writeFile(join(artifacts, 'registration-mobile.png'), Buffer.from((await call('Page.captureScreenshot', { format: 'png' })).data, 'base64'));
   await evaluate("document.querySelector('[data-action=close-modal]').click()");
+  for (const width of [320, 768, 1024]) {
+    await call('Emulation.setDeviceMetricsOverride', { width, height: 844, deviceScaleFactor: 1, mobile: width < 760 });
+    for (const route of Object.keys(routes)) {
+      await evaluate(`location.hash = ${JSON.stringify(route)}`);
+      await waitFor(`document.querySelector('.content')?.dataset.page === ${JSON.stringify(route)}`);
+      assert.equal(await evaluate(`document.documentElement.scrollWidth <= ${width}`), true, `${route} overflowed at ${width}px`);
+      assert.equal(await evaluate("document.querySelectorAll('main h1').length"), 1, `${route} has an invalid page heading count`);
+    }
+    await evaluate("location.hash = 'dashboard'");
+    await waitFor("Boolean(document.querySelector('.hero'))");
+    assert.equal(await evaluate("document.querySelector('.next-card').getBoundingClientRect().height > 0"), true, 'Recommendation is hidden');
+  }
+  await call('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
   const repository = new Repository(':memory:');
   const ai = new AIService({ provider: 'disabled' });
   const speech = new SpeechService({ provider: 'disabled' });
@@ -104,19 +140,34 @@ try {
     await call('Page.navigate', { url: `http://localhost:${port}` });
     await waitFor("Boolean(document.querySelector('.preview-notice'))");
     await evaluate("document.querySelector('.topbar [data-action=auth]').click()");
-    await evaluate(`document.querySelector('#name').value = 'Browser Learner'; document.querySelector('#email').value = 'browser@example.com'; document.querySelector('#password').value = 'browser-test-password'; document.querySelector('#auth-form').requestSubmit()`);
+    await evaluate(`(() => {
+      const originalFetch = window.fetch;
+      window.registrationRequests = 0;
+      window.fetch = (...args) => {
+        if (args[0] === '/api/auth/register') window.registrationRequests++;
+        return originalFetch(...args);
+      };
+      document.querySelector('#name').value = 'Browser Learner';
+      document.querySelector('#email').value = 'browser@example.com';
+      document.querySelector('#password').value = 'browser-test-password';
+      const form = document.querySelector('#auth-form');
+      form.requestSubmit();
+      form.requestSubmit();
+      return form.getAttribute('aria-busy') === 'true' && form.querySelector('[type=submit]').disabled;
+    })()`).then(pending => assert.equal(pending, true));
     await waitFor("!document.querySelector('.preview-notice') && !document.querySelector('#modal').open");
+    assert.equal(await evaluate('window.registrationRequests'), 1);
     assert.equal(await evaluate("fetch('/api/dashboard').then(response => response.json()).then(data => data.stats.totalWords)"), 0);
     await evaluate("document.querySelector('.topbar [data-action=settings]').click()");
     await evaluate("document.querySelector('#language').value = 'French'; document.querySelector('#language').dispatchEvent(new Event('change',{bubbles:true})); document.querySelector('#level').value = 'C1'; document.querySelector('#settings-form').requestSubmit()");
-    await waitFor("!document.querySelector('#modal').open && document.querySelector('.language-switch').textContent.includes('French')");
+    await waitFor("!document.querySelector('#modal').open && document.querySelector('.language-switch')?.textContent.includes('French')");
     await evaluate("document.querySelector('.topbar [data-action=language-picker]').click(); document.querySelector('[data-action=add-language]').click(); document.querySelector('#add-language-form').requestSubmit()");
-    await waitFor("!document.querySelector('#modal').open && document.querySelector('.language-switch').textContent.includes('Kannada')");
+    await waitFor("!document.querySelector('#modal').open && document.querySelector('.language-switch')?.textContent.includes('Kannada')");
     assert.equal(await evaluate("fetch('/api/profiles').then(r=>r.json()).then(data=>data.profiles.length)"),3);
     await evaluate("document.querySelector('[data-action=search]').click(); document.querySelector('#universal-search').value='Kannada'; document.querySelector('#universal-search').dispatchEvent(new Event('input',{bubbles:true}))");
     await waitFor("document.querySelector('#search-results').textContent.includes('Kannada learning profile')");
     await evaluate("document.querySelector('[data-action=close-modal]').click(); document.querySelector('.topbar [data-action=language-picker]').click(); document.querySelector('[data-language=French]').click()");
-    await waitFor("!document.querySelector('#modal').open && document.querySelector('.language-switch').textContent.includes('French')");
+    await waitFor("!document.querySelector('#modal').open && document.querySelector('.language-switch')?.textContent.includes('French')");
     await evaluate("document.querySelector('[data-route=practice]').click()");
     await evaluate("document.querySelector('#generate-form').requestSubmit()");
     await waitFor("document.querySelector('#modal').open && document.querySelector('.config-code')");
@@ -129,6 +180,7 @@ try {
     await waitFor("document.querySelector('#language-tool-form') && document.querySelector('.tool-status')?.textContent.includes('Service settings configured')");
     await evaluate("document.querySelector('#tool-text').value='Private learning text.'; document.querySelector('#language-tool-form').requestSubmit()");
     await waitFor("document.querySelector('.tool-output .translated-text')?.textContent.includes('Hello') && !document.querySelector('.busy-banner')");
+    await writeFile(join(artifacts, 'translation-mobile.png'), Buffer.from((await call('Page.captureScreenshot', { format: 'png' })).data, 'base64'));
     assert.equal(await evaluate("fetch('/api/dashboard').then(r=>r.json()).then(data=>data.toolHistory.length)"),1);
     await evaluate("document.querySelector('[data-action=open-tool-practice]').click()");
     await waitFor("document.querySelector('.content')?.dataset.page === 'practice' && document.querySelector('.question-options')");
@@ -166,6 +218,12 @@ try {
     assert.equal(await evaluate("document.querySelectorAll('.guide-message time[datetime]').length"), 2);
     assert.equal(await evaluate("document.querySelector('.guide-user .guide-bubble').getBoundingClientRect().right > document.querySelector('.guide-assistant .guide-bubble').getBoundingClientRect().right || getComputedStyle(document.querySelector('.guide-user')).justifyContent === 'flex-end'"), true);
     assert.equal(await evaluate("document.querySelector('#guide-panel').getBoundingClientRect().left >= 0"), true);
+    assert.equal(await evaluate(`(() => {
+      const toast = document.querySelector('#toast');
+      const composer = document.querySelector('#guide-compose').getBoundingClientRect();
+      return !toast.classList.contains('visible') || toast.getBoundingClientRect().top >= composer.bottom;
+    })()`), true, 'Notification covers the LinguaGuide composer');
+    await writeFile(join(artifacts, 'linguaguide-mobile.png'), Buffer.from((await call('Page.captureScreenshot', { format: 'png' })).data, 'base64'));
     await evaluate("window.guideBeforeReload = true");
     await call('Page.reload');
     await waitFor("!window.guideBeforeReload && document.querySelector('.evidence-grid') && document.querySelector('#guide-launcher')");
@@ -184,8 +242,21 @@ try {
     await evaluate("document.querySelector('[data-route=translate]').click()");
     assert.equal(await evaluate("Boolean(document.querySelector('.tool-output .translated-text'))"),false,'private tool results must clear on logout');
     await evaluate("document.querySelector('.topbar [data-action=auth]').click(); document.querySelector('[data-action=auth-mode]').click(); document.querySelector('#email').value = 'browser@example.com'; document.querySelector('#password').value = 'browser-test-password'; document.querySelector('#auth-form').requestSubmit()");
-    await waitFor("!document.querySelector('.preview-notice') && document.querySelector('.language-switch').textContent.includes('French')");
+    await waitFor("!document.querySelector('.preview-notice') && document.querySelector('.language-switch')?.textContent.includes('French')");
     assert.equal(await evaluate('document.documentElement.scrollWidth <= innerWidth'), true);
+    await verifyBrowserPdf({ evaluate, waitFor });
+    await call('Page.reload');
+    await waitFor("!window.pdfSmoke && document.querySelector('.content') && !document.querySelector('.preview-notice')");
+    await verifyBrowserOcr({ evaluate, waitFor, async configureAzure() {
+      const { ocr } = orchestrator.services;
+      ocr.status = () => ({ configured: true, provider: 'azure-document-intelligence' });
+      ocr.extract = async ({ bytes, mimeType }) => {
+        assert.ok(Buffer.isBuffer(bytes));
+        assert.equal(mimeType, 'image/png');
+        return { text: 'Text from the Azure fixture.', source: 'azure-document-intelligence', pages: 1 };
+      };
+      await call('Page.reload');
+    } });
   } finally { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); repository.close(); }
   assert.deepEqual(errors, []);
   console.log('Browser smoke passed: 16 routes, 17 tools, layouts, themes, search, profiles, configuration gating, translation-to-quiz, writing and cultural learning feedback, file upload, and logout privacy. LinguaGuide, structured Tutor replies, translation history, and learning evidence. AI outputs use an isolated test provider.');

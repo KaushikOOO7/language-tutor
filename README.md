@@ -26,10 +26,10 @@ Open **http://localhost:3000**. Without an AI provider, the app displays an expl
 | --- | --- |
 | AI Text Translator | Structured Translation Agent; optional Azure Translator evidence; AI credentials |
 | Voice Translator | Real recorded WAV → transcription → translation → optional connected learning; speech + AI |
-| Camera Translator | Browser camera capture → real OCR → translation; camera access + OCR + AI |
-| Image Translator | PNG/JPEG upload → real OCR → translation; OCR + AI |
+| Camera Translator | Camera capture → browser OCR → editable text → translation; camera access + AI |
+| Image Translator | PNG/JPEG → browser OCR → editable text → translation; AI |
 | Live Conversation Translator | Owned two-person sessions with typed or recorded turns; AI, plus speech for voice |
-| Document Translator | Bounded TXT, Markdown, CSV, HTML, DOCX extraction; OCR for PDF; Document Translation Agent; AI |
+| Document Translator | Browser PDF extraction and scan OCR; server TXT, Markdown, CSV, HTML, and DOCX extraction; Document Translation Agent |
 | Website & Text Translator | Pasted text/HTML or safe public HTTPS text extraction; AI |
 | AI Grammar Checker | Grammar Agent corrections and Writing Agent revision; AI |
 | AI Writing Assistant | Purpose/tone-aware revision with grammar coordination; AI |
@@ -98,9 +98,15 @@ SPEECH_MODEL=whisper-1
 
 This option transcribes the recording and provides speaking-language feedback. It **does not measure pronunciation or acoustic fluency**, and the UI says so. Recordings must be 1–60 seconds. Audio is held transiently and sent to the configured speech provider; audio bytes are not persisted. Transcripts and valid measurements are saved as learner evidence. Microphone access needs localhost or HTTPS. Listening exercises use an installed browser/device voice, not AI-generated audio; if the target-language voice is missing, the app asks the learner to install one.
 
-## Configure OCR and optional Azure text services
+## Browser OCR and optional Azure text services
 
-Images, camera captures, and PDFs need Azure Document Intelligence:
+Image and Camera Translator read PNG and JPEG files up to 8 MB inside the browser. Pick one or two OCR languages, select **Extract text**, then review or edit the result before translating. Camera capture needs localhost or HTTPS. Supported models are English (`eng`), Spanish (`spa`), French (`fra`), German (`deu`), Portuguese (`por`), Hindi (`hin`), Kannada (`kan`), and Tamil (`tam`). OCR language settings are independent of the translation language.
+
+`npm ci --omit=optional` prepares the pinned Tesseract.js and PDF.js browser assets under `public/ocr-assets/`. Use `npm run prepare:ocr-assets` after an install with lifecycle scripts disabled. For Vercel, publish those files with the frontend at `/ocr-assets/` on the same origin. The versioned PDF.js module, worker, fonts, CMaps, ICC profiles, and WASM decoders come from the same package. The browser loads PDF.js when you select a PDF and loads the OCR models only when a page needs OCR.
+
+In Document Translator, select a PDF, check its page count and first-page preview, and choose a page range. The browser reads searchable text and uses the selected OCR languages for scans. It processes up to 20 pages per job, with a 120-second extraction limit. OCR is sequential and each rendered page is capped at 2,200 pixels per side and 3.5 megapixels. Pages that need rendering can fail if they contain an image larger than 24 megapixels. The review shows pages that were empty, failed, or were outside the completed range. The 8 MB file limit and 24,000-character extraction limit apply. Unlock password-protected PDFs locally before opening them. Translation receives the reviewed text.
+
+Choose Azure OCR explicitly to send an image or PDF to Azure Document Intelligence when configured:
 
 ```dotenv
 OCR_PROVIDER=azure-document-intelligence

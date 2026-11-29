@@ -31,6 +31,7 @@ const paths = {
   stop: '<rect x="5" y="5" width="14" height="14" rx="2"/>',
   info: '<circle cx="12" cy="12" r="9"/><path d="M12 11v6M12 7h.01"/>',
   logout: '<path d="M9 4H4v16h5M14 8l4 4-4 4M8 12h12"/>',
+  login: '<path d="M15 4h5v16h-5M4 12h12m-5-5 5 5-5 5"/>',
   refresh: '<path d="M20 7v5h-5M4 17v-5h5M6.1 6a8 8 0 0 1 13.7 6M4.2 12A8 8 0 0 0 18 18"/>',
   leaf: '<path d="M20 3c1 10-1 17-9 17-8 0-9-9-4-12 4-2 8-1 13-5zM4 21 16 9"/>',
 };

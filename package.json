@@ -9,10 +9,22 @@
   "scripts": {
     "start": "node server/index.mjs",
     "dev": "node --watch server/index.mjs",
+    "postinstall": "npm run prepare:ocr-assets",
+    "prepare:ocr-assets": "node scripts/prepare-ocr-assets.mjs",
     "test": "node --test --test-concurrency=1 tests/*.test.mjs",
     "check": "node scripts/check.mjs"
   },
   "dependencies": {
-    "pg": "^8.23.1"
+    "@tesseract.js-data/deu": "1.0.0",
+    "@tesseract.js-data/eng": "1.0.0",
+    "@tesseract.js-data/fra": "1.0.0",
+    "@tesseract.js-data/hin": "1.0.0",
+    "@tesseract.js-data/kan": "1.0.0",
+    "@tesseract.js-data/por": "1.0.0",
+    "@tesseract.js-data/spa": "1.0.0",
+    "@tesseract.js-data/tam": "1.0.0",
+    "pdfjs-dist": "6.5.438",
+    "pg": "^8.23.1",
+    "tesseract.js": "7.0.0"
   }
 }

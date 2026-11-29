@@ -4,7 +4,7 @@ import { AppError } from './errors.mjs';
 import { languageMap } from '../public/languages.js';
 import { translationTools } from '../public/catalog.js';
 import { languageProfileValues, learningWrites } from './learning/commit.mjs';
-import { summarizeLearning } from './learning/analytics.mjs';
+import { summarizeActivity, summarizeLearning } from './learning/analytics.mjs';
 import { PostgresGuideStore } from './postgres-guide.mjs';
 import { decode, searchPattern, timestamp } from './guide-store.mjs';
 
@@ -100,10 +100,10 @@ export class PostgresRepository {
     const saved = await first(db, `SELECT * FROM language_profiles WHERE ${scoped}`, [userId, selected]);
     return profileRecord(saved || active, selected);
   }
-  async profiles(userId) {
+  async profiles(userId, today) {
     return this.withClient(async db => {
       const rows = await all(db, 'SELECT * FROM language_profiles WHERE user_id = $1 ORDER BY updated_at DESC', [userId]);
-      return Promise.all(rows.map(async row => ({ ...profileRecord(row, row.language), stats: await this.getStats(db, userId, row.language) })));
+      return Promise.all(rows.map(async row => ({ ...profileRecord(row, row.language), stats: await this.getStats(db, userId, row.language, today) })));
     }, userId);
   }
   async storeProfile(db, userId, profile) {
@@ -181,9 +181,10 @@ export class PostgresRepository {
     }, userId);
   }
   async getVocabulary(db, userId, language, limit = 300) {
-    return (await all(db, `SELECT * FROM vocabulary WHERE ${scoped} ORDER BY due_at LIMIT $3`, [userId, language, limit]))
+    return (await all(db, `SELECT v.*, (SELECT count(*)::int FROM reviews r WHERE r.word_id = v.id AND r.user_id = v.user_id) AS review_count
+      FROM vocabulary v WHERE v.user_id = $1 AND v.language = $2 ORDER BY due_at LIMIT $3`, [userId, language, limit]))
       .map(row => ({ id: row.id, term: row.term, translation: row.translation, example: row.example, tags: row.tags,
-        dueAt: timestamp(row.due_at), repetitions: row.repetitions, intervalDays: row.interval_days, ease: row.ease }));
+        dueAt: timestamp(row.due_at), reviewCount: row.review_count, repetitions: row.repetitions, intervalDays: row.interval_days, ease: row.ease }));
   }
   vocabulary(userId, language) { return this.withClient(db => this.getVocabulary(db, userId, language), userId); }
   word(userId, language, id) {
@@ -193,35 +194,39 @@ export class PostgresRepository {
       return { ...row, due_at: timestamp(row.due_at) };
     }, userId);
   }
-  async getStats(db, userId, language) {
+  async getStats(db, userId, language, today = Date.now()) {
     const scope = [userId, language];
-    const counts = await first(db, `SELECT count(*)::int AS "totalWords", count(*) FILTER (WHERE due_at <= now())::int AS "dueWords",
-      count(*) FILTER (WHERE repetitions >= 3)::int AS "practicedWords" FROM vocabulary WHERE ${scoped}`, scope);
+    const counts = await first(db, `SELECT count(*)::int AS "totalWords", count(*) FILTER (WHERE due_at <= $3::timestamptz)::int AS "dueWords",
+      count(*) FILTER (WHERE repetitions >= 3)::int AS "practicedWords" FROM vocabulary WHERE ${scoped}`, [...scope, new Date(today).toISOString()]);
+    const { totalReviews } = await first(db, `SELECT count(*)::int AS "totalReviews" FROM reviews r
+      JOIN vocabulary v ON v.id = r.word_id AND v.user_id = r.user_id WHERE v.user_id = $1 AND v.language = $2`, scope);
     const activity = await this.dailyRows(db, scope);
-    const totals = summarizeLearning({ activity, evidence: [], words: 0, lessons: 0, dueWords: 0, grammarChecks: 0, profile: { language } });
+    const totals = summarizeActivity(activity, today);
     const recentScores = (await all(db, `SELECT score, kind, created_at FROM attempts WHERE ${scoped} AND score IS NOT NULL ORDER BY ${sort} LIMIT 7`, scope))
       .map(row => ({ score: row.score, kind: row.kind, date: timestamp(row.created_at) }));
-    return { ...counts, sessions: totals.sessions, streak: totals.streak, weeklyMinutes: totals.weekly.minutes, week: totals.week, recentScores };
+    return { ...counts, totalReviews, sessions: totals.sessions, streak: totals.streak, weeklyMinutes: totals.weekly.minutes,
+      weeklySeconds: totals.weekly.seconds, week: totals.week, recentScores };
   }
-  stats(userId, language) { return this.withClient(db => this.getStats(db, userId, language), userId); }
+  stats(userId, language, today) { return this.withClient(db => this.getStats(db, userId, language, today), userId); }
   dailyRows(db, scope) {
     return all(db, `SELECT to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS day, count(*) AS attempts, sum(duration_seconds) AS seconds
       FROM attempts WHERE ${scoped} GROUP BY day`, scope);
   }
-  analytics(userId, profile, dueWords) {
+  analytics(userId, profile, dueWords, today = Date.now()) {
     return this.withClient(async db => {
       const scope = [userId, profile.language];
       const activity = await this.dailyRows(db, scope);
+      const period = [...scope, new Date(today).toISOString()];
       const evidence = await all(db, `SELECT a.kind, a.result, a.created_at, l.content ->> 'skill' AS skill
         FROM attempts a LEFT JOIN activities l ON l.id = a.activity_id AND l.user_id = a.user_id AND l.language = a.language
-        WHERE a.user_id = $1 AND a.language = $2 AND a.created_at >= (date_trunc('month', now() AT TIME ZONE 'UTC') - interval '1 month') AT TIME ZONE 'UTC'
-          AND a.kind IN ('quiz','speaking','listening','writing')`, scope);
+        WHERE a.user_id = $1 AND a.language = $2 AND a.created_at >= (date_trunc('month', $3::timestamptz AT TIME ZONE 'UTC') - interval '1 month') AT TIME ZONE 'UTC'
+          AND a.kind IN ('quiz','speaking','listening','writing')`, period);
       const { words, lessons, grammarChecks } = await first(db, `SELECT
-        (SELECT count(*) FROM vocabulary WHERE ${scoped} AND created_at >= date_trunc('month', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC') AS words,
+        (SELECT count(*) FROM vocabulary WHERE ${scoped} AND created_at >= date_trunc('month', $3::timestamptz AT TIME ZONE 'UTC') AT TIME ZONE 'UTC') AS words,
         (SELECT count(*) FROM activities WHERE ${scoped} AND kind = 'lesson' AND completed_at IS NOT NULL) AS lessons,
-        (SELECT count(*) FROM tool_history WHERE ${scoped} AND tool = 'grammar-check') AS "grammarChecks"`, scope);
+        (SELECT count(*) FROM tool_history WHERE ${scoped} AND tool = 'grammar-check') AS "grammarChecks"`, period);
       const upcoming = await first(db, `SELECT id, content FROM activities WHERE ${scoped} AND kind = 'lesson' AND completed_at IS NULL ORDER BY ${sort} LIMIT 1`, scope);
-      return summarizeLearning({ activity, evidence, words, lessons, dueWords, grammarChecks, upcoming, profile });
+      return summarizeLearning({ activity, evidence, words, lessons, dueWords, grammarChecks, upcoming, profile, today });
     }, userId);
   }
   async getAttempts(db, userId, language) {
@@ -297,8 +302,9 @@ export class PostgresRepository {
           startedAt: timestamp(step.started_at), finishedAt: timestamp(step.finished_at), errorCode: step.error_code })) }));
     }, userId);
   }
-  toolHistory(userId) {
-    return this.withClient(async db => (await all(db, `SELECT * FROM tool_history WHERE user_id = $1 ORDER BY ${sort} LIMIT 15`, [userId])).map(toolRecord), userId);
+  toolHistory(userId, language = null) {
+    return this.withClient(async db => (await all(db, `SELECT * FROM tool_history WHERE user_id = $1 AND ($2::text IS NULL OR language = $2)
+      ORDER BY ${sort} LIMIT 15`, [userId, language])).map(toolRecord), userId);
   }
   translations(userId, { query, offset, favourites }) {
     return this.withClient(async db => {
@@ -315,10 +321,12 @@ export class PostgresRepository {
       if (!row) throw missing('TRANSLATION_NOT_FOUND', 'This translation was not found.');
     }, userId);
   }
-  notifications(userId, offset = 0) {
+  notifications(userId, offset = 0, language = null) {
     return this.withClient(async db => {
-      const rows = await all(db, `SELECT * FROM notifications WHERE user_id = $1 ORDER BY ${sort} LIMIT 21 OFFSET $2`, [userId, offset]);
-      const { unread } = await first(db, 'SELECT count(*)::int AS unread FROM notifications WHERE user_id = $1 AND read_at IS NULL', [userId]);
+      const owned = `FROM notifications n JOIN activities a ON a.id = n.activity_id AND a.user_id = n.user_id
+        WHERE n.user_id = $1 AND ($2::text IS NULL OR a.language = $2)`;
+      const rows = await all(db, `SELECT n.* ${owned} ORDER BY n.created_at DESC, n.id DESC LIMIT 21 OFFSET $3`, [userId, language, offset]);
+      const { unread } = await first(db, `SELECT count(*)::int AS unread ${owned} AND n.read_at IS NULL`, [userId, language]);
       return { notifications: rows.slice(0, 20).map(row => ({ id: row.id, title: row.title, createdAt: timestamp(row.created_at), readAt: timestamp(row.read_at) })),
         unread, nextOffset: rows.length > 20 ? offset + 20 : null };
     }, userId);

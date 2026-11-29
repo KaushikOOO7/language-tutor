@@ -36,15 +36,24 @@ export async function handleGuide({ url, method, store, userId, profile, ai, cap
   const regenerate = data.regenerate ? uuid(data.regenerate, 'Response ID') : null;
   const page = guideContext(data.page, data.tool);
   if (!regenerate && await store.hasRequest(userId, id, requestId)) return store.get(userId, id);
-  const saved = revision ? await store.get(userId, id) : null;
+  const { language } = profile;
+  let saved = revision ? await store.get(userId, id, null, regenerate ? null : language) : null;
   if (saved && saved.conversation.revision !== revision) throw staleConversation();
-  const history = saved?.messages || [];
-  if (regenerate && (history.at(-1)?.id !== regenerate || history.at(-2)?.role !== 'user')) throw staleConversation();
-  const message = regenerate ? history.at(-2).content : text(data.message, 'Message', 4000);
+  let message;
+  if (regenerate) {
+    const [question, reply] = saved?.messages.slice(-2) || [];
+    if (question?.role !== 'user' || reply?.role !== 'assistant' || reply.id !== regenerate) throw staleConversation();
+    if (question.language !== language || reply.language !== language) {
+      throw new AppError(409, 'GUIDE_LANGUAGE_MISMATCH', `Switch to ${question.language} to regenerate this reply.`);
+    }
+    message = question.content;
+    saved = await store.get(userId, id, question.position, language);
+    if (saved.conversation.revision !== revision) throw staleConversation();
+  } else message = text(data.message, 'Message', 4000);
   const createdAt = new Date().toISOString();
-  const answer = await guideReply({ ai, profile, ...page, message, history: regenerate ? history.slice(0, -2) : history,
+  const answer = await guideReply({ ai, profile, ...page, message, history: saved?.messages || [],
     capabilities, signal, regenerate: Boolean(regenerate) });
   signal.throwIfAborted();
-  return store.save(userId, { id, requestId, revision, regenerate, language: profile.language, message, answer: answer.content,
+  return store.save(userId, { id, requestId, revision, regenerate, language, message, answer: answer.content,
     metadata: guideMetadata(answer), createdAt });
 }

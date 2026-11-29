@@ -10,7 +10,7 @@ export const conversationTitle = message => Array.from(message.replace(/\s+/g, '
 export const decode = (value, fallback = null) => value == null ? fallback : typeof value === 'string' ? JSON.parse(value) : value;
 export const timestamp = value => value instanceof Date ? value.toISOString() : value;
 export const mapConversation = row => ({ id: row.id, title: row.title, revision: row.revision, updatedAt: timestamp(row.updated_at), createdAt: timestamp(row.created_at) });
-export const mapMessage = row => ({ id: row.id, position: row.position, role: row.role, content: row.content,
+export const mapMessage = row => ({ id: row.id, position: row.position, role: row.role, content: row.content, language: row.language,
   createdAt: timestamp(row.created_at), updatedAt: timestamp(row.updated_at), metadata: decode(row.metadata, {}) });
 export function messagePage(rows, limit = MESSAGE_LIMIT) {
   return { messages: rows.slice(0, limit).reverse().map(mapMessage), before: rows.length > limit ? rows[limit - 1].position : null };
@@ -35,11 +35,12 @@ export class SQLiteGuideStore {
     return { conversations: rows.slice(0, LIST_LIMIT).map(mapConversation), nextOffset: rows.length > LIST_LIMIT ? offset + LIST_LIMIT : null };
   }
 
-  get(userId, id, before = null) {
+  get(userId, id, before = null, language = null) {
     const row = this.db.prepare('SELECT * FROM conversations WHERE id = ? AND user_id = ?').get(id, userId);
     if (!row) throw missingConversation();
     const messages = this.db.prepare(`SELECT * FROM messages WHERE conversation_id = ? AND user_id = ?
-      AND position < ? ORDER BY position DESC LIMIT ?`).all(id, userId, before ?? 2147483647, MESSAGE_LIMIT + 1);
+      AND position < ? AND (? IS NULL OR language = ?) ORDER BY position DESC LIMIT ?`)
+      .all(id, userId, before ?? 2147483647, language, language, MESSAGE_LIMIT + 1);
     return { conversation: mapConversation(row), ...messagePage(messages) };
   }
 

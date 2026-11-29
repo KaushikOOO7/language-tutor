@@ -15,15 +15,16 @@ export class PostgresGuideStore {
     }, userId);
   }
 
-  get(userId, id, before) {
-    return this.repository.withClient(db => this.read(db, userId, id, before), userId);
+  get(userId, id, before, language = null) {
+    return this.repository.withClient(db => this.read(db, userId, id, before, language), userId);
   }
 
-  async read(db, userId, id, before) {
+  async read(db, userId, id, before, language = null) {
     const conversation = await first(db, 'SELECT * FROM conversations WHERE id = $1 AND user_id = $2 FOR SHARE', [id, userId]);
     if (!conversation) throw missingConversation();
     const { rows } = await db.query(`SELECT * FROM messages WHERE conversation_id = $1 AND user_id = $2
-      AND position < $3 ORDER BY position DESC LIMIT $4`, [id, userId, before ?? 2147483647, MESSAGE_LIMIT + 1]);
+      AND position < $3 AND ($4::text IS NULL OR language = $4) ORDER BY position DESC LIMIT $5`,
+    [id, userId, before ?? 2147483647, language, MESSAGE_LIMIT + 1]);
     return { conversation: mapConversation(conversation), ...messagePage(rows) };
   }
 

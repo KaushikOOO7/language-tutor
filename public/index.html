@@ -7,14 +7,15 @@
     <meta name="description" content="Language Tutor Bot — a coordinated team of AI agents, a learning journey that is yours.">
     <title>Lingua — Language Tutor Bot</title>
     <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+    <link rel="stylesheet" href="/tokens.css">
     <link rel="stylesheet" href="/styles.css">
     <link rel="stylesheet" href="/ecosystem.css">
     <script type="module" src="/app.js"></script>
   </head>
   <body>
-    <div id="app"><div class="initial-loader"><span class="brand-mark">l.</span><p>Opening your learning space…</p></div></div>
+    <div id="app"><div class="initial-loader" role="status"><span class="brand-mark" aria-hidden="true">l.</span><p>Opening your learning space…</p></div></div>
     <div id="linguaguide"></div>
-    <dialog id="modal" aria-label="Account and learning preferences"></dialog>
+    <dialog id="modal" aria-labelledby="modal-title" aria-describedby="modal-description"></dialog>
     <div id="toast" role="status" aria-live="polite"></div>
   </body>
 </html>

@@ -4,12 +4,14 @@ import { toolCatalog, translationTools } from '../../public/catalog.js';
 import { validateWav } from '../ai/speech.mjs';
 import { validateUpload } from './documents.mjs';
 
+const maxExtractedTextLength = 24_000;
+
 export function requiredText(value, label, max = 6000) {
   if (typeof value !== 'string' || !value.trim() || value.length > max) throw new AppError(400, 'INVALID_TOOL_INPUT', `${label} must contain 1 to ${max} characters.`);
   return value.trim();
 }
 const language = (value, allowAuto = false) => {
-  if ((allowAuto && value === 'Auto') || Object.hasOwn(languageMap, value)) return value;
+  if (typeof value === 'string' && ((allowAuto && value === 'Auto') || Object.hasOwn(languageMap, value))) return value;
   throw new AppError(422, 'LANGUAGE_UNSUPPORTED', 'Choose a language from the language selector. Provider capabilities vary by language.');
 };
 function base64(value, label, max) {
@@ -29,9 +31,21 @@ export function toolInput(id, body, profile) {
     input.sourceLanguage = language(body.sourceLanguage); // Explicit locale improves speech recognition.
   }
   if (['image','document'].includes(tool.input)) {
+    const hasFile = Object.hasOwn(body, 'fileBase64');
+    const hasText = Object.hasOwn(body, 'extractedText');
+    if (hasFile === hasText) throw new AppError(400, 'INVALID_TOOL_INPUT', 'Send exactly one of fileBase64 or extractedText.');
     input.filename = requiredText(body.filename, 'Filename', 180).replace(/[\\/\x00-\x1f]/g, '_');
-    input.file = base64(body.fileBase64, 'File', 10667000);
-    input.format = validateUpload(input.file, input.filename, tool.input === 'image');
+    if (hasText) {
+      const text = body.extractedText;
+      if (typeof text === 'string' && text.length > maxExtractedTextLength) {
+        throw new AppError(413, 'DOCUMENT_TOO_LONG', 'Extracted text exceeds 24,000 characters. Submit a shorter selection.');
+      }
+      input.extractedText = requiredText(text, 'Extracted text', maxExtractedTextLength);
+      if (input.extractedText.includes('\0')) throw new AppError(400, 'INVALID_TOOL_INPUT', 'Extracted text must be plain text.');
+    } else {
+      input.file = base64(body.fileBase64, 'File', 10667000);
+      input.format = validateUpload(input.file, input.filename, tool.input === 'image');
+    }
   }
   if (tool.input === 'web') {
     if (body.url) input.url = requiredText(body.url, 'Website URL', 2048);

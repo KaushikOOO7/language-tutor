@@ -255,7 +255,7 @@ export class LinguaGuide {
       ${this.userId ? button('History', 'history', `aria-pressed="${Boolean(this.history)}" ${disabled}`) : ''}
       ${button(icon('close'), 'close', 'aria-label="Close LinguaGuide"', 'icon-button')}</header>
       ${this.error ? `<div class="guide-error" role="alert">${e(this.error)}${this.failed ? `<div>${this.failed.stale ? button('Reload conversation', 'reload') : button('Retry', 'retry')}${button('Back to message', 'edit-message')}</div>` : ''}</div>` : ''}
-      ${this.loading ? '<div class="guide-loading" role="status">Loading conversations…</div>' : ''}
+      ${this.loading ? '<div class="guide-loading" role="status"><span class="spinner" aria-hidden="true"></span>Loading conversation…</div>' : ''}
       ${this.userId ? this.history ? this.historyView(disabled) : this.chatView(disabled) : '<div class="guide-guest"><p>Find a language tool, get help with the current page, and save your conversations.</p>' + button('Sign in or create an account', 'auth', '', 'btn') + '</div>'}`;
     const log = this.root.querySelector('.guide-log');
     if (log) log.scrollTop = preserveScroll ? previousScroll + log.scrollHeight - previousHeight : log.scrollHeight;
@@ -288,22 +288,22 @@ export class LinguaGuide {
     const suggestions = !messages.length ? ['How do I use this page?', 'Help me practise a language', 'Show my learning progress'] : latest?.metadata?.suggestions || [];
     return `<div class="guide-log" role="log" aria-label="Conversation" aria-live="polite">
       ${this.before !== null ? button('Load earlier messages', 'earlier', disabled) : ''}
-      ${!messages.length && !this.loading ? '<p class="guide-welcome">Ask about this page, find a tool, or tell me what you’d like to practise.</p>' : ''}
+      ${!messages.length && !this.loading ? '<div class="guide-welcome"><h3>How can I help?</h3><p>Ask about this page, find a tool, or tell me what you’d like to practise.</p></div>' : ''}
       ${messages.map(item => {
         const user = item.role === 'user';
         const action = item.metadata?.action;
         const activity = item === latest ? item.metadata?.activity : null;
         return `<article class="guide-message ${user ? 'guide-user' : 'guide-assistant'}">${user ? '' : avatar()}<div class="guide-bubble">
-          <div class="guide-message-meta"><strong>${user ? 'You' : 'LinguaGuide'}</strong><time datetime="${e(item.createdAt)}" title="${e(dateTime(item.createdAt))}">${e(time(item.createdAt))}</time></div>
+          <div class="guide-message-meta"><span><strong>${user ? 'You' : 'LinguaGuide'}</strong>${item.language ? ` · ${e(item.language)}` : ''}</span><time datetime="${e(item.createdAt)}" title="${e(dateTime(item.createdAt))}">${e(time(item.createdAt))}</time></div>
           <div class="guide-text" dir="auto">${e(item.content)}</div>
           ${action ? button(`Open Feature · ${e(action.name)} ${icon('arrow')}`, 'navigate', `data-route="${e(action.route)}" data-tool="${e(action.tool || '')}"`, 'btn btn-light') : ''}
           ${activity ? button('Create practice activity', 'start-activity', `data-kind="${e(activity)}"`, 'btn btn-light') : ''}
           ${!user ? `<div class="guide-message-actions">${button('Copy', 'copy', `data-id="${e(item.id)}"`)}${item === latest && !this.failed ? button('Regenerate', 'regenerate', `data-id="${e(item.id)}" ${disabled}`) : ''}</div>` : ''}
           </div></article>`;
       }).join('')}
-      ${this.pending ? '<div class="guide-typing" role="status"><span></span><span></span><span></span> LinguaGuide is typing</div>' : ''}
+      ${this.pending ? '<div class="guide-typing" role="status"><span aria-hidden="true"></span><span aria-hidden="true"></span><span aria-hidden="true"></span> LinguaGuide is typing</div>' : ''}
       ${!pending && suggestions.length ? `<div class="guide-suggestions">${suggestions.map((suggestion, index) => button(e(suggestion), 'suggest', `data-index="${index}" ${disabled}`, 'btn btn-light')).join('')}</div>` : ''}
       </div><form class="guide-compose" id="guide-compose"><textarea id="guide-message" name="guideMessage" aria-label="Message LinguaGuide" placeholder="Message LinguaGuide" rows="2" maxlength="4000" required ${disabled || this.failed ? 'readonly' : ''}>${e(this.draft)}</textarea>
-      <button class="btn" aria-label="${this.pending ? 'Sending message' : 'Send message'}" ${disabled || this.failed ? 'disabled' : ''}>${icon('send')}</button></form>`;
+      <button type="submit" class="btn" aria-label="${this.pending ? 'Sending message' : 'Send message'}" ${disabled || this.failed ? 'disabled' : ''}>${this.pending ? '<span class="spinner" aria-hidden="true"></span>' : icon('send')}</button></form>`;
   }
 }

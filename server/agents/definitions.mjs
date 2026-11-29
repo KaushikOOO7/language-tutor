@@ -37,7 +37,7 @@ export const agents = {
   },
   assessment: {
     name: 'Assessment Agent', description: 'Find strengths and the next area to improve.',
-    instructions: 'Assess only the supplied learner performance. Use objective quiz/review results when provided. The score is an educational estimate, not an official CEFR certificate. Do not equate a short conversation with a formal proficiency exam. Identify specific strengths and weaknesses with evidence.',
+    instructions: 'Assess only the supplied learner performance. Use scored question results when provided and treat recall ratings as self-reported. Base any acoustic claims on supplied speech measurements. Identify specific strengths and areas to practise with evidence. Keep feedback and topic descriptions qualitative. Put any educational estimates only in their designated structured fields.',
     schema: obj({ feedback: str(3000), estimatedLevel: enumeration(levels), score: num(), strengths: arr(str(500), 5), weaknesses: arr(str(500), 5), topics: arr(obj({ topic: str(120), mastery: num() }), 6), memory }),
   },
   progress: {

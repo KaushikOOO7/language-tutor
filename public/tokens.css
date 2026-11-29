@@ -1,9 +1,81 @@
 :root {
-  --background: #faf9f5;
-  --ink: #303c30;
-  --muted: #8a9581;
-  --line: #e9e9df;
-  --nav: #18372f;
-  --green: #3c6049;
-  --lime: #d1edb8;
+  color-scheme: light;
+  --font: 'DM Sans', 'Segoe UI', system-ui, sans-serif;
+  --font-display: 'Instrument Serif', Georgia, serif;
+  --text-small: .8125rem;
+  --text-body: .9375rem;
+  --text-heading: clamp(1.9rem, 3vw, 2.65rem);
+  --space-1: .25rem;
+  --space-2: .5rem;
+  --space-3: .75rem;
+  --space-4: 1rem;
+  --space-5: 1.5rem;
+  --space-6: 2rem;
+  --space-7: 2.75rem;
+  --radius-control: .65rem;
+  --radius-card: 1rem;
+  --radius-panel: 1.35rem;
+  --radius-pill: 999px;
+  --control-height: 2.75rem;
+  --shadow-card: 0 2px 5px #153a2510;
+  --shadow-panel: 0 24px 75px #0c211b40;
+  --sidebar-width: 15rem;
+  --gutter: clamp(1rem, 3vw, 2.75rem);
+  --background: #f5f6f1;
+  --panel: #fffefa;
+  --soft: #ecf2e8;
+  --selected: #deedda;
+  --ink: #19352c;
+  --muted: #52665b;
+  --line: #dbe4db;
+  --control-border: #879d90;
+  --nav: #142f27;
+  --nav-ink: #eaf2ea;
+  --nav-muted: #adC3b7;
+  --green: #28634b;
+  --action: #205940;
+  --action-hover: #164531;
+  --on-action: #fff;
+  --lime: #d5edba;
+  --focus: #127353;
+  --focus-on-dark: #c8efa8;
+  --hero: #1c4738;
+  --hero-ink: #fcfff3;
+  --hero-muted: #d1e6d6;
+  --lavender: #eeeaf7;
+  --lavender-ink: #564577;
+  --amber: #f6eddd;
+  --amber-ink: #715027;
+  --error: #9a382a;
+  --error-surface: #faebe6;
+  --error-line: #d5978b;
 }
+
+[data-theme='dark'] {
+  color-scheme: dark;
+  --background: #13211c;
+  --panel: #1a2e25;
+  --soft: #243b2f;
+  --selected: #304c39;
+  --ink: #edf5e9;
+  --muted: #b8cabe;
+  --line: #3a5144;
+  --control-border: #799787;
+  --nav: #0c1e17;
+  --green: #bce1a9;
+  --action: #c0dfa9;
+  --action-hover: #d8edc8;
+  --on-action: #173c2c;
+  --focus: #c8efa8;
+  --hero: #234b38;
+  --lavender: #342e47;
+  --lavender-ink: #e0d1f5;
+  --amber: #493827;
+  --amber-ink: #f3d7ab;
+  --error: #ffb8a9;
+  --error-surface: #442b28;
+  --error-line: #b97669;
+}
+
+/* Keep this breakpoint in sync with the navigation media query in app.js. */
+@media (max-width: 760px) { :root { --sidebar-width: 0rem; } }

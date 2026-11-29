@@ -2,8 +2,8 @@
 export const sample = {
   user: { name: 'Alex', email: 'Sample learner' },
   profile: { language: 'Spanish', nativeLanguage: 'English', level: 'A2', goal: 'Feel confident in everyday conversations and travel.', dailyMinutes: 20 },
-  stats: { sessions: 12, streak: 7, weeklyMinutes: 94, totalWords: 84, dueWords: 8, practicedWords: 36,
-    week: [8, 15, 12, 20, 9, 16, 14].map((minutes, i) => ({ date: new Date(Date.now() - (6 - i) * 86400000).toISOString().slice(0, 10), minutes })),
+  stats: { sessions: 12, streak: 7, weeklyMinutes: 94, weeklySeconds: 94 * 60, totalWords: 84, dueWords: 8, practicedWords: 36,
+    week: [8, 15, 12, 20, 9, 16, 14].map((minutes, i) => ({ date: new Date(Date.now() - (6 - i) * 86400000).toISOString().slice(0, 10), minutes, seconds: minutes * 60 })),
     recentScores: [{ score: 72, kind: 'quiz' }, { score: 81, kind: 'reading' }, { score: 85, kind: 'quiz' }] },
   vocabulary: [
     { id: 'sample-1', term: 'aprovechar', translation: 'to make the most of', example: 'Quiero aprovechar mi viaje para practicar español.', tags: ['travel'], dueAt: '2020-01-01', repetitions: 2 },
