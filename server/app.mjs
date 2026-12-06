@@ -109,6 +109,7 @@ function redactResults(result) {
 
 export function createApplication({ config, repository: repo, ai, speech, orchestrator, translation = orchestrator.services.translation, ocr = orchestrator.services.ocr }) {
   const limiter = new RateLimiter();
+  const pendingGuideReplies = new Set();
   const allowedOrigins = new Set([config.origin]);
   if (!config.secureCookie && ['127.0.0.1', 'localhost'].includes(config.host)) {
     allowedOrigins.add(`http://127.0.0.1:${config.port}`); allowedOrigins.add(`http://localhost:${config.port}`);
@@ -179,7 +180,7 @@ export function createApplication({ config, repository: repo, ai, speech, orches
           try {
             const capabilities = { ai: ai.status(), speech: speech.status(), translation: translation.status(), ocr: ocr.status() };
             const result = await handleGuide({ url, method, store: repo.guide, userId, profile, ai, capabilities, signal: controller.signal, text: textField,
-              body: () => readJSON(request), limit: action => limiter.take(`guide:${userId}:${action}`, 40, 3600000) });
+              pendingReplies: pendingGuideReplies, body: () => readJSON(request), limit: action => limiter.take(`guide:${userId}:${action}`, 40, 3600000) });
             send(response, 200, result);
           } finally { response.off('close', cancel); }
           return;

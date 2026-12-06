@@ -14,7 +14,7 @@ const number = (value, label, fallback = 0) => {
   return output;
 };
 
-export async function handleGuide({ url, method, store, userId, profile, ai, capabilities, body, signal, limit, text }) {
+export async function handleGuide({ url, method, store, userId, profile, ai, capabilities, body, signal, limit, text, pendingReplies }) {
   const route = url.pathname.slice('/api/guide/'.length);
   if (method === 'GET' && route === 'conversations') {
     const query = url.searchParams.get('q')?.trim() || '';
@@ -31,6 +31,17 @@ export async function handleGuide({ url, method, store, userId, profile, ai, cap
   const id = uuid(data.id, 'Conversation ID');
   if (route === 'rename') return { conversation: await store.rename(userId, id, text(data.title, 'Conversation title', 100)) };
   if (route === 'delete') { await store.delete(userId, id); return { ok: true }; }
+  const key = `${userId}:${id}`;
+  if (pendingReplies.has(key)) throw new AppError(409, 'GUIDE_BUSY', 'LinguaGuide is already replying in this conversation. Try again in a moment.');
+  pendingReplies.add(key);
+  try {
+    return await saveReply({ data, id, store, userId, profile, ai, capabilities, signal, text });
+  } finally {
+    pendingReplies.delete(key);
+  }
+}
+
+async function saveReply({ data, id, store, userId, profile, ai, capabilities, signal, text }) {
   const revision = number(data.revision, 'conversation revision');
   const requestId = uuid(data.requestId, 'Message ID');
   const regenerate = data.regenerate ? uuid(data.regenerate, 'Response ID') : null;
@@ -51,8 +62,18 @@ export async function handleGuide({ url, method, store, userId, profile, ai, cap
     if (saved.conversation.revision !== revision) throw staleConversation();
   } else message = text(data.message, 'Message', 4000);
   const createdAt = new Date().toISOString();
-  const answer = await guideReply({ ai, profile, ...page, message, history: saved?.messages || [],
-    capabilities, signal, regenerate: Boolean(regenerate) });
+  let answer;
+  try {
+    answer = await guideReply({ ai, profile, ...page, message, history: saved?.messages || [],
+      capabilities, signal, regenerate: Boolean(regenerate), variation: revision });
+  } catch (error) {
+    if (error.code === 'AI_TIMEOUT') throw new AppError(504, 'AI_TIMEOUT', 'LinguaGuide took too long to reply. You can retry your message.');
+    if (error.code === 'AI_RATE_LIMITED') throw new AppError(502, error.code, 'Gemini is busy right now. Try this message again in a moment.');
+    if (['AI_PROVIDER_ERROR', 'AI_UNREACHABLE', 'INVALID_AI_OUTPUT'].includes(error.code)) {
+      throw new AppError(502, error.code, 'LinguaGuide couldn’t complete a reply just now. You can retry your message.');
+    }
+    throw error;
+  }
   signal.throwIfAborted();
   return store.save(userId, { id, requestId, revision, regenerate, language, message, answer: answer.content,
     metadata: guideMetadata(answer), createdAt });

@@ -127,9 +127,16 @@ details[open] > summary { margin-bottom:15px; }
   position: fixed; right: 24px; bottom: 24px; top: auto; left: auto; z-index: 55;
   display: grid; place-items: center; width: 54px; height: 54px; border: 1px solid #65836c;
   border-radius: 50%; background: var(--nav); color: var(--nav-ink); cursor: pointer;
-  box-shadow: 0 8px 24px #122c2650; transition: transform .18s, background .18s;
+  box-shadow: 0 8px 24px #122c2650; transition: transform .18s ease, background .18s ease;
 }
+.guide-launcher[aria-expanded="false"] { animation: guide-float 5s ease-in-out infinite; }
+.guide-launcher::before {
+  content: ""; position: absolute; inset: 0; border-radius: inherit; pointer-events: none;
+  box-shadow: 0 0 14px color-mix(in srgb, var(--green) 70%, transparent); opacity: .55;
+}
+.guide-launcher[aria-expanded="false"]::before { animation: guide-breathe 5s ease-in-out infinite; }
 .guide-launcher:hover { transform: translateY(-3px); background: #315744; }
+.guide-launcher:active { transform: scale(.94); }
 .guide-launcher .icon { width: 24px; height: 24px; }
 .guide-tooltip {
   position: absolute; right: calc(100% + 8px); padding: 5px 9px; border-radius: 8px;
@@ -141,9 +148,14 @@ details[open] > summary { margin-bottom:15px; }
   height: min(40rem, calc(100dvh - 106px)); display: flex; flex-direction: column; overflow: hidden;
   border: 1px solid var(--line); border-radius: 18px; background: var(--panel); color: var(--ink);
   box-shadow: 0 16px 48px #102f2340;
-  transition: opacity .18s ease, transform .18s ease, visibility .18s allow-discrete;
+  opacity: 0; visibility: hidden; pointer-events: none;
+  transform: translateY(9px) scale(.98); transform-origin: bottom right;
+  transition: opacity .22s ease, transform .24s ease, visibility 0s linear .24s;
 }
-@starting-style { .guide-panel:not([hidden]) { opacity: 0; transform: translateY(10px); } }
+.guide-panel[data-open] {
+  opacity: 1; visibility: visible; pointer-events: auto; transform: none;
+  transition-delay: 0s;
+}
 .guide-header { display: flex; align-items: center; gap: 9px; padding: .65rem .8rem; border-bottom: 1px solid var(--line); background:var(--soft); }
 .guide-header > div { flex: 1; min-width: 0; }
 .guide-header h2 { font-size: 16px; margin: 0; }
@@ -158,7 +170,8 @@ details[open] > summary { margin-bottom:15px; }
 .guide-guest .btn { margin-top: 12px; }
 .guide-error { background:var(--error-surface); color:var(--error); border-bottom:1px solid var(--error-line); }
 .guide-error .btn { color:inherit; }
-.guide-message { display: flex; align-items: flex-start; gap: 6px; margin: 0 0 .85rem; animation: guide-arrival .18s ease both; }
+.guide-message { display: flex; align-items: flex-start; gap: 6px; margin: 0 0 .85rem; }
+.guide-message-enter { animation: guide-arrival .18s ease-out both; }
 .guide-user { justify-content: flex-end; }
 .guide-message .tutor-avatar { flex: 0 0 25px; height: 25px; width: 25px; }
 .guide-message .tutor-avatar .icon { width: 14px; height: 14px; }
@@ -171,11 +184,14 @@ details[open] > summary { margin-bottom:15px; }
 .guide-message-actions, .guide-suggestions { display: flex; flex-wrap: wrap; gap: 5px; }
 .guide-message-actions .btn { padding-inline:.45rem; font-size:var(--text-small); }
 .guide-suggestions .btn { text-align:start; font-size:var(--text-small); }
+.guide-panel :is(.btn, .icon-button) { transition: background-color .15s ease, transform .15s ease; }
+.guide-panel :is(.btn, .icon-button):not(:disabled):hover { transform: translateY(-1px); }
+.guide-panel :is(.btn, .icon-button):not(:disabled):active { transform: scale(.96); }
 .guide-compose .btn { align-self:flex-end; }
 .guide-typing { display: flex; align-items: center; gap: 4px; color: var(--muted); font-size:var(--text-small); padding: 8px; }
-.guide-typing span { width: 5px; height: 5px; border-radius: 50%; background: currentColor; animation: guide-dots 1.2s infinite alternate; }
-.guide-typing span:nth-child(2) { animation-delay: .2s; }
-.guide-typing span:nth-child(3) { animation-delay: .4s; margin-right: 5px; }
+.guide-typing span { width: 5px; height: 5px; border-radius: 50%; background: currentColor; animation: guide-dots 1.25s ease-in-out infinite; }
+.guide-typing span:nth-child(2) { animation-delay: .14s; }
+.guide-typing span:nth-child(3) { animation-delay: .28s; margin-right: 5px; }
 .guide-compose, #guide-search { display: flex; align-items: center; gap: 8px; }
 .guide-compose { padding: .75rem; border-top: 1px solid var(--line); }
 .guide-compose textarea, #guide-search input { flex: 1; min-width: 0; padding: 7px 9px; }
@@ -195,7 +211,7 @@ details[open] > summary { margin-bottom:15px; }
 #command-form { flex-wrap: wrap; }
 #command-form input { flex: 1; min-width: 100px; }
 .content > .footer { margin-right: 64px; }
-body:has(.guide-panel:not([hidden])) #toast {
+body:has(.guide-panel[data-open]) #toast {
   right:90px;
   bottom:14px;
   max-width:min(27rem, calc(100vw - 104px));
@@ -203,16 +219,23 @@ body:has(.guide-panel:not([hidden])) #toast {
   overflow:auto;
   overflow-wrap:anywhere;
 }
-body:has(.guide-panel:not([hidden])) #toast.visible { pointer-events:auto; }
+body:has(.guide-panel[data-open]) #toast.visible { pointer-events:auto; }
+@keyframes guide-float { 50% { translate: 0 -4px; } }
+@keyframes guide-breathe { 50% { opacity: .9; transform: scale(1.07); } }
 @keyframes guide-arrival { from { opacity: 0; transform: translateY(5px); } }
-@keyframes guide-dots { to { opacity: .3; transform: translateY(-3px); } }
+@keyframes guide-dots {
+  0%, 60%, 100% { opacity: .5; transform: translateY(0); }
+  30% { opacity: 1; transform: translateY(-3px); }
+}
 @media (max-width: 520px) {
   .guide-panel { right: 16px; }
   #toast { right: 16px; }
 }
 @media (prefers-reduced-motion: reduce) {
-  .guide-launcher, .guide-panel { transition: none; }
-  .guide-message, .guide-typing span { animation: none; }
+  .guide-launcher, .guide-panel, .guide-panel :is(.btn, .icon-button) { transition: none; }
+  .guide-launcher[aria-expanded="false"], .guide-launcher[aria-expanded="false"]::before,
+  .guide-message-enter, .guide-typing span, .guide-panel .btn .spinner { animation: none; }
+  .guide-launcher:is(:hover, :active), .guide-panel :is(.btn, .icon-button):not(:disabled):is(:hover, :active) { transform: none; }
 }
 .tutor-sections { margin: 12px 0 0; }
 .tutor-sections dt { font-weight:750; margin-top:.7rem; color:var(--green); }

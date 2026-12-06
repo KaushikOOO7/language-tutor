@@ -13,7 +13,7 @@ export class LinguaGuide {
     Object.assign(this, options);
     this.reset();
     root.innerHTML = `<button type="button" class="guide-launcher" id="guide-launcher" data-guide="toggle" aria-controls="guide-panel"></button>
-      <section id="guide-panel" class="guide-panel" aria-labelledby="guide-heading" hidden></section>`;
+      <section id="guide-panel" class="guide-panel" aria-labelledby="guide-heading" aria-hidden="true" inert></section>`;
     this.launcher = root.querySelector('#guide-launcher');
     this.panel = root.querySelector('#guide-panel');
     root.addEventListener('click', event => this.click(event).catch(error => this.showError(error)));
@@ -64,41 +64,48 @@ export class LinguaGuide {
 
   close() {
     this.opened = false;
-    this.render();
     this.launcher.focus();
+    this.render();
   }
 
   async open() {
     this.opened = true;
-    if (!this.userId || this.restored) { this.render('guide-message'); return; }
+    if (!this.userId || this.restored || this.loading) { this.render('guide-message'); return; }
     await this.read(async () => {
       const user = this.userId;
       const remembered = localStorage.getItem(`linguaguide:${this.userId}`);
+      if (remembered) {
+        try {
+          await this.load(remembered);
+          if (this.userId === user) this.restored = true;
+          return;
+        } catch (error) {
+          if (error.code !== 'GUIDE_NOT_FOUND') throw error;
+        }
+      }
+      if (this.userId !== user) return;
       const { conversations } = await this.api('/api/guide/conversations');
       if (this.userId !== user) return;
-      const id = remembered || conversations[0]?.id;
+      const id = conversations[0]?.id;
       if (id) {
         try { await this.load(id); }
-        catch (error) {
-          if (error.code !== 'GUIDE_NOT_FOUND') throw error;
-          if (conversations[0]?.id && conversations[0].id !== id) await this.load(conversations[0].id);
-        }
+        catch (error) { if (error.code !== 'GUIDE_NOT_FOUND') throw error; }
       }
       if (this.userId === user) this.restored = true;
     });
     if (this.opened) this.root.querySelector('#guide-message')?.focus();
   }
 
-  async read(operation, preserveScroll = false) {
+  async read(operation, options) {
     if (this.loading) return;
     this.loading = true;
     this.error = null;
     const user = this.userId;
-    this.render(null, preserveScroll);
+    this.render(null, options);
     try { await operation(); }
     catch (error) { if (this.userId === user) this.error = error.message; }
     finally {
-      if (this.userId === user) { this.loading = false; this.render(null, preserveScroll); }
+      if (this.userId === user) { this.loading = false; this.render(null, options); }
     }
   }
 
@@ -143,7 +150,7 @@ export class LinguaGuide {
     this.error = null;
     this.failed = null;
     this.pending = pending;
-    this.render();
+    this.render(null, { animate: true });
     try {
       const data = await this.api('/api/guide/reply', request);
       if (this.userId !== user || this.pending !== pending) return;
@@ -157,7 +164,7 @@ export class LinguaGuide {
     } finally {
       if (this.userId === user && this.pending === pending) {
         this.pending = null;
-        this.render('guide-message');
+        this.render('guide-message', { animate: true });
       }
     }
   }
@@ -186,7 +193,7 @@ export class LinguaGuide {
         if (this.userId !== user) return;
         this.messages = [...data.messages, ...this.messages];
         this.before = data.before;
-      }, true);
+      }, { preserveScroll: true });
     }
     if (action === 'new') {
       this.restored = true; this.current = fresh(); this.before = null; this.messages = []; this.draft = ''; this.failed = null;
@@ -235,7 +242,7 @@ export class LinguaGuide {
     }
   }
 
-  render(focus, preserveScroll = false) {
+  render(focus, { preserveScroll = false, animate = false } = {}) {
     const active = this.root.contains(document.activeElement) ? document.activeElement : null;
     const activeId = focus || active?.id;
     const activeAction = !activeId && active?.dataset.guide;
@@ -245,11 +252,13 @@ export class LinguaGuide {
     const oldLog = this.root.querySelector('.guide-log');
     const previousHeight = oldLog?.scrollHeight || 0;
     const previousScroll = oldLog?.scrollTop || 0;
+    const previousMessages = animate && new Set(Array.from(oldLog?.querySelectorAll('[data-message]') ?? [], item => item.dataset.message));
     const disabled = this.loading || this.pending ? 'disabled' : '';
     this.launcher.setAttribute('aria-label', `${this.opened ? 'Close' : 'Open'} LinguaGuide`);
     this.launcher.setAttribute('aria-expanded', String(this.opened));
     this.launcher.innerHTML = `${icon(this.opened ? 'close' : 'chat')}<span class="guide-tooltip" aria-hidden="true">LinguaGuide</span>`;
-    this.panel.hidden = !this.opened;
+    this.panel.toggleAttribute('data-open', this.opened);
+    this.panel.setAttribute('aria-hidden', String(!this.opened));
     this.panel.inert = !this.opened;
     this.panel.innerHTML = `      <header class="guide-header">${avatar()}<div><h2 id="guide-heading">LinguaGuide</h2><p>${e(this.history ? 'Conversation history' : this.current.title)}</p></div>
       ${this.userId ? button('History', 'history', `aria-pressed="${Boolean(this.history)}" ${disabled}`) : ''}
@@ -258,7 +267,16 @@ export class LinguaGuide {
       ${this.loading ? '<div class="guide-loading" role="status"><span class="spinner" aria-hidden="true"></span>Loading conversation…</div>' : ''}
       ${this.userId ? this.history ? this.historyView(disabled) : this.chatView(disabled) : '<div class="guide-guest"><p>Find a language tool, get help with the current page, and save your conversations.</p>' + button('Sign in or create an account', 'auth', '', 'btn') + '</div>'}`;
     const log = this.root.querySelector('.guide-log');
-    if (log) log.scrollTop = preserveScroll ? previousScroll + log.scrollHeight - previousHeight : log.scrollHeight;
+    if (log) {
+      if (preserveScroll) log.scrollTop = previousScroll + log.scrollHeight - previousHeight;
+      else if (animate && oldLog && this.opened && !matchMedia('(prefers-reduced-motion: reduce)').matches) {
+        for (const item of log.querySelectorAll('[data-message]')) {
+          if (!previousMessages.has(item.dataset.message)) item.classList.add('guide-message-enter');
+        }
+        log.scrollTop = previousScroll;
+        log.scrollTo({ top: log.scrollHeight, behavior: 'smooth' });
+      } else log.scrollTop = log.scrollHeight;
+    }
     const next = (activeId && document.getElementById(activeId)) || (activeAction && [...this.root.querySelectorAll('[data-guide]')].find(item => item.dataset.guide === activeAction && item.dataset.id === activeItem));
     if (next && this.opened) {
       next.focus({ preventScroll: true });
@@ -293,7 +311,8 @@ export class LinguaGuide {
         const user = item.role === 'user';
         const action = item.metadata?.action;
         const activity = item === latest ? item.metadata?.activity : null;
-        return `<article class="guide-message ${user ? 'guide-user' : 'guide-assistant'}">${user ? '' : avatar()}<div class="guide-bubble">
+        const key = user ? item.id : `${item.id}:${item.updatedAt}`;
+        return `<article class="guide-message ${user ? 'guide-user' : 'guide-assistant'}" data-message="${e(key)}">${user ? '' : avatar()}<div class="guide-bubble">
           <div class="guide-message-meta"><span><strong>${user ? 'You' : 'LinguaGuide'}</strong>${item.language ? ` · ${e(item.language)}` : ''}</span><time datetime="${e(item.createdAt)}" title="${e(dateTime(item.createdAt))}">${e(time(item.createdAt))}</time></div>
           <div class="guide-text" dir="auto">${e(item.content)}</div>
           ${action ? button(`Open Feature · ${e(action.name)} ${icon('arrow')}`, 'navigate', `data-route="${e(action.route)}" data-tool="${e(action.tool || '')}"`, 'btn btn-light') : ''}
