@@ -309,8 +309,23 @@ input[type='radio'], input[type='checkbox'] { accent-color: var(--green); }
 .password-control { position: relative; }
 .password-control input { padding-inline-end: 4.75rem; }
 .password-toggle { position: absolute; inset-inline-end: .2rem; top: 50%; transform: translateY(-50%); padding: 0 .62rem; }
-#toast { position: fixed; right: 24px; bottom: 91px; z-index: 70; max-width: min(27rem, calc(100vw - 2rem)); padding: .75rem 1rem; border-radius: var(--radius-control); color: var(--nav-ink); background: var(--nav); box-shadow: var(--shadow-panel); opacity: 0; transform: translateY(.5rem); pointer-events: none; transition: opacity .2s, transform .2s; }
-#toast.visible { opacity: 1; transform: none; }
+#toast {
+    position: fixed;
+    left: 24px;
+    right: auto;
+    bottom: 91px;
+    z-index: 70;
+    max-width: min(27rem, calc(100vw - 2rem));
+    padding: .75rem 1rem;
+    border-radius: var(--radius-control);
+    color: var(--nav-ink);
+    background: var(--nav);
+    box-shadow: var(--shadow-panel);
+    opacity: 0;
+    transform: translateY(.5rem);
+    pointer-events: none;
+    transition: opacity .2s, transform .2s;
+}#toast.visible { opacity: 1; transform: none; }
 .initial-loader { min-height: 100dvh; display: flex; justify-content: center; align-items: center; gap: .75rem; color: var(--green); }
 .dashboard-state { min-height: 100dvh; display: grid; place-items: center; padding: var(--gutter); }
 .dashboard-state-card { width: min(100%, 33rem); display: grid; justify-items: start; gap: var(--space-3); }

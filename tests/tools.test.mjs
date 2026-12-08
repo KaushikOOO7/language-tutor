@@ -44,9 +44,12 @@ for (const tool of toolCatalog.filter(tool => tool.id !== 'tts')) {
 test('text translation retries HTTP 503 and is saved if cultural context is unavailable', async t => {
   const { ai, orchestrator, repository, user } = setup();
   t.after(() => repository.close());
+  const warnings = t.mock.method(console, 'warn', () => {});
+  const info = t.mock.method(console, 'info', () => {});
   const translation = outputFor('translation');
   const calls = [];
-  ai.provider = new OpenAICompatibleProvider(ai.settings, async (_url, { body }) => {
+  const translationRequests = [];
+  ai.provider = new OpenAICompatibleProvider(ai.settings, async (url, { body, signal }) => {
     const system = JSON.parse(body).messages[0].content;
     if (system.startsWith('You are the Cultural Context Agent of')) {
       calls.push('culture');
@@ -54,7 +57,11 @@ test('text translation retries HTTP 503 and is saved if cultural context is unav
     }
     assert.match(system, /^You are the Translation Agent of/);
     calls.push('translation');
-    if (calls.length === 1) return new Response(null, { status: 503 });
+    translationRequests.push({ url, body, signal });
+    if (calls.length === 1) return Response.json([{ error: {
+      code: 503, status: 'UNAVAILABLE', message: 'High demand for ' + ai.settings.apiKey,
+      details: [{ 'x-goog-api-key': 'another-test-credential' }],
+    } }], { status: 503 });
     return Response.json({ choices: [{ message: { content: JSON.stringify(translation) } }] });
   });
 
@@ -70,11 +77,34 @@ test('text translation retries HTTP 503 and is saved if cultural context is unav
     ['culture', 'failed', 'AI_PROVIDER_UNAVAILABLE'],
   ]);
   assert.deepEqual(calls, ['translation', 'translation', 'culture']);
+  assert.equal(translationRequests[0].url, translationRequests[1].url);
+  assert.equal(translationRequests[0].body, translationRequests[1].body);
+  assert.strictEqual(translationRequests[0].signal, translationRequests[1].signal);
+  const [failure, culture] = warnings.mock.calls.map(({ arguments: [, json] }) => JSON.parse(json));
+  assert.equal(failure.runId, result.runId);
+  assert.equal(failure.stage, 'translation');
+  assert.equal(failure.section, 1);
+  assert.equal(failure.attempt, 1);
+  assert.equal(failure.upstreamStatus, 503);
+  assert.deepEqual(JSON.parse(failure.providerErrorBody), [{ error: {
+    code: 503, status: 'UNAVAILABLE', message: 'High demand for [REDACTED]',
+    details: [{ 'x-goog-api-key': '[REDACTED]' }],
+  } }]);
+  assert.equal(culture.runId, result.runId);
+  assert.equal(culture.stage, 'culture');
+  assert.equal(culture.attempt, 1);
+  assert.equal(culture.upstreamStatus, 503);
+  assert.deepEqual(info.mock.calls.map(({ arguments: [label, json] }) => [label, JSON.parse(json).attempt]), [
+    ['AI provider retry started', 2],
+    ['AI provider retry succeeded', 2],
+  ]);
 });
 
 test('text translation reports persistent provider unavailability after one retry', async t => {
   const { ai, orchestrator, repository, user } = setup();
   t.after(() => repository.close());
+  const warnings = t.mock.method(console, 'warn', () => {});
+  t.mock.method(console, 'info', () => {});
   let calls = 0;
   ai.provider = new OpenAICompatibleProvider(ai.settings, async () => {
     calls++;
@@ -84,8 +114,79 @@ test('text translation reports persistent provider unavailability after one retr
   await assert.rejects(orchestrator.execute(user.id, 'tool', toolInput('translate', requestFor('translate'), profile)),
     { status: 503, code: 'AI_PROVIDER_UNAVAILABLE' });
   assert.equal(calls, 2);
+  assert.deepEqual(warnings.mock.calls.map(({ arguments: [, json] }) => {
+    const { stage, attempt, upstreamStatus } = JSON.parse(json);
+    return [stage, attempt, upstreamStatus];
+  }), [['translation', 1, 503], ['translation', 2, 503]]);
   assert.equal(repository.toolHistory(user.id).length, 0);
   assert.equal(repository.runs(user.id)[0].status, 'failed');
+});
+
+test('text translation preserves the original 503 when its retry reaches the same deadline', async t => {
+  const { ai, orchestrator, repository, user } = setup();
+  t.after(() => repository.close());
+  const warnings = t.mock.method(console, 'warn', () => {});
+  t.mock.method(console, 'info', () => {});
+  ai.settings.timeoutMs = 1800;
+  const signals = [];
+  ai.provider = new OpenAICompatibleProvider(ai.settings, async (_url, { signal }) => {
+    signals.push(signal);
+    if (signals.length === 1) return new Response('High demand', { status: 503 });
+    return new Promise((_, reject) => {
+      const guard = setTimeout(() => reject(new Error('Retry did not stop')), 4000);
+      signal.addEventListener('abort', () => {
+        clearTimeout(guard);
+        reject(signal.reason);
+      }, { once: true });
+    });
+  });
+
+  await assert.rejects(orchestrator.execute(user.id, 'tool', toolInput('translate', requestFor('translate'), profile)),
+    { status: 503, code: 'AI_PROVIDER_UNAVAILABLE' });
+  assert.equal(signals.length, 2);
+  assert.strictEqual(signals[0], signals[1]);
+  assert.equal(signals[1].aborted, true);
+  assert.equal(warnings.mock.calls.at(-1).arguments[0], 'AI provider deadline reached after HTTP 503');
+  assert.equal(repository.toolHistory(user.id).length, 0);
+});
+
+test('text translation skips a provider retry that cannot fit the original deadline', async t => {
+  const { ai, orchestrator, repository, user } = setup();
+  t.after(() => repository.close());
+  const warnings = t.mock.method(console, 'warn', () => {});
+  let calls = 0;
+  ai.provider = new OpenAICompatibleProvider(ai.settings, async () => {
+    calls++;
+    return new Response(null, { status: 503, headers: { 'Retry-After': '60' } });
+  });
+
+  await assert.rejects(orchestrator.execute(user.id, 'tool', toolInput('translate', requestFor('translate'), profile)),
+    { status: 503, code: 'AI_PROVIDER_UNAVAILABLE' });
+  assert.equal(calls, 1);
+  const { retryAfterMs, retrySkipped } = JSON.parse(warnings.mock.calls[0].arguments[1]);
+  assert.equal(retryAfterMs, 60_000);
+  assert.equal(retrySkipped, 'deadline');
+});
+
+test('text translation remains available when the cultural context call is rate limited', async t => {
+  const { ai, orchestrator, repository, user } = setup();
+  t.after(() => repository.close());
+  t.mock.method(console, 'warn', () => {});
+  const translation = outputFor('translation');
+  let cultureRequests = 0;
+  ai.provider = new OpenAICompatibleProvider(ai.settings, async (_url, { body }) => {
+    if (JSON.parse(body).messages[0].content.startsWith('You are the Cultural Context Agent of')) {
+      cultureRequests++;
+      return new Response(null, { status: 429 });
+    }
+    return Response.json({ choices: [{ message: { content: JSON.stringify(translation) } }] });
+  });
+
+  const result = await orchestrator.execute(user.id, 'tool', toolInput('translate', requestFor('translate'), profile));
+  assert.equal(result.toolResult.text, translation.translatedText);
+  assert.equal(result.toolResult.culturalContext, undefined);
+  assert.equal(cultureRequests, 1);
+  assert.equal(repository.toolHistory(user.id)[0].id, result.toolRecordId);
 });
 
 test('Kannada speech becomes English learning material through a coordinated workflow',async t => {

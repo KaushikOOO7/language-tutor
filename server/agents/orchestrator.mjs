@@ -82,7 +82,7 @@ export class AgentOrchestrator {
     const signal = AbortSignal.any([abort.signal, AbortSignal.timeout(workflow === 'tool' ? 600000 : 240000), ...(requestSignal ? [requestSignal] : [])]);
     const outputs = {};
     let firstFailure;
-    const invoke = async (id, task, dependencies = {}, { tolerateProviderUnavailable = false } = {}) => {
+    const invoke = async (id, task, dependencies = {}, { optional = false } = {}) => {
       signal.throwIfAborted();
       const stepId = await this.repo.startStep(runId, id, userId);
       try {
@@ -90,6 +90,7 @@ export class AgentOrchestrator {
         const output = await this.ai.generate({
           ...definition, context: await this.repo.context(userId, language, id), task, dependencies, signal,
           retryOnUnavailable: workflow === 'tool' && request.tool === 'translate' && id === 'translation',
+          trace: { runId, stage: id, section: task.section },
         });
         try { validateAgentSemantics(id, output, task); }
         catch { throw new AppError(502, 'INVALID_AI_OUTPUT', 'The AI returned an inconsistent learning activity. Please try again.'); }
@@ -99,7 +100,7 @@ export class AgentOrchestrator {
       } catch (error) {
         const code = publicError(error).code;
         await this.repo.finishStep(stepId, null, code, userId);
-        if (tolerateProviderUnavailable && code === 'AI_PROVIDER_UNAVAILABLE') return;
+        if (optional && !signal.aborted && (code.startsWith('AI_') || code === 'INVALID_AI_OUTPUT')) return;
         firstFailure ||= error;
         abort.abort();
         throw error;
