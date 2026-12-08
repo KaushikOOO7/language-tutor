@@ -169,7 +169,7 @@ export async function guideReply({ ai, profile, page, tool, message, history: tu
       })) },
     task: { message: instruction, sourceText, regenerate, mode: kind, translationTarget: target },
     dependencies: {},
-    signal: AbortSignal.any([signal, AbortSignal.timeout(15000)]),
+    signal,
   });
   if (answer.scope === 'out_of_scope') return rejected();
   const updated = sourceText || target ? learning : rememberLearning(learning, answer.learning, instruction);

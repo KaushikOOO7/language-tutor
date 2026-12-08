@@ -5,6 +5,7 @@ import { toolInput } from '../server/tools/input.mjs';
 import { toolCatalog } from '../public/catalog.js';
 import { languageCatalog } from '../public/languages.js';
 import { SpeechService } from '../server/ai/speech.mjs';
+import { OpenAICompatibleProvider } from '../server/ai/providers.mjs';
 
 const png = Buffer.from([137,80,78,71,13,10,26,10,0,0,0,0]);
 function withServices(options = {}) {
@@ -39,6 +40,53 @@ for (const tool of toolCatalog.filter(tool => tool.id !== 'tts')) {
     for (const output of Object.values(result.outputs)) assert.equal(output.memory,undefined);
   });
 }
+
+test('text translation retries HTTP 503 and is saved if cultural context is unavailable', async t => {
+  const { ai, orchestrator, repository, user } = setup();
+  t.after(() => repository.close());
+  const translation = outputFor('translation');
+  const calls = [];
+  ai.provider = new OpenAICompatibleProvider(ai.settings, async (_url, { body }) => {
+    const system = JSON.parse(body).messages[0].content;
+    if (system.startsWith('You are the Cultural Context Agent of')) {
+      calls.push('culture');
+      return new Response(null, { status: 503 });
+    }
+    assert.match(system, /^You are the Translation Agent of/);
+    calls.push('translation');
+    if (calls.length === 1) return new Response(null, { status: 503 });
+    return Response.json({ choices: [{ message: { content: JSON.stringify(translation) } }] });
+  });
+
+  const result = await orchestrator.execute(user.id, 'tool', toolInput('translate', requestFor('translate'), profile));
+
+  assert.equal(result.toolResult.text, translation.translatedText);
+  assert.equal(result.toolResult.culturalContext, undefined);
+  assert.equal(repository.toolHistory(user.id)[0].id, result.toolRecordId);
+  const [run] = repository.runs(user.id);
+  assert.equal(run.status, 'completed');
+  assert.deepEqual(run.steps.map(({ agent, status, errorCode }) => [agent, status, errorCode]), [
+    ['translation', 'completed', null],
+    ['culture', 'failed', 'AI_PROVIDER_UNAVAILABLE'],
+  ]);
+  assert.deepEqual(calls, ['translation', 'translation', 'culture']);
+});
+
+test('text translation reports persistent provider unavailability after one retry', async t => {
+  const { ai, orchestrator, repository, user } = setup();
+  t.after(() => repository.close());
+  let calls = 0;
+  ai.provider = new OpenAICompatibleProvider(ai.settings, async () => {
+    calls++;
+    return new Response(null, { status: 503 });
+  });
+
+  await assert.rejects(orchestrator.execute(user.id, 'tool', toolInput('translate', requestFor('translate'), profile)),
+    { status: 503, code: 'AI_PROVIDER_UNAVAILABLE' });
+  assert.equal(calls, 2);
+  assert.equal(repository.toolHistory(user.id).length, 0);
+  assert.equal(repository.runs(user.id)[0].status, 'failed');
+});
 
 test('Kannada speech becomes English learning material through a coordinated workflow',async t => {
   const env = withServices();t.after(() => env.repository.close());

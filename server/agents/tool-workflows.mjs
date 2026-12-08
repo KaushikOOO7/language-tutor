@@ -104,7 +104,8 @@ export async function executeLanguageTool({ request, profile, invoke, group, ser
     }
     result.tone = request.tone || 'natural';
     result.translationProvider = useRegister ? 'AI register translation' : services.translation.status().provider === 'azure' ? 'Azure Translator' : 'AI translation';
-    await invoke('culture', { ...task, text:text.slice(0,6000), translatedText:result.text.slice(0,6000) });
+    await invoke('culture', { ...task, text:text.slice(0,6000), translatedText:result.text.slice(0,6000) },
+      {}, { tolerateProviderUnavailable: tool === 'translate' });
     if (['voice-translate','live-conversation'].includes(tool)) await invoke('voice', { ...task, actualTranscript:text, translatedText:result.text,
       previousTurns:session?.turns || [], speechEvidence }, { translation:outputs.translation, culture:outputs.culture });
   }
